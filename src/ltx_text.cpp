@@ -257,10 +257,14 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
     fb::LifetimeScope _fb_weights(fb::Lifetime::Weights);
     // One weight slot for every resident tensor of the load (E29: the per-tensor Gemma walk into a fragmented
     // durable band passed the budget inside its plan, 12-20), at the plan's declared layout, validated after (E57).
-    const auto declared = StageResourcePlanScope::current();
-    const bool projections_resident = !declared || declared->linear_output_tile == 0;
+    // (the representation: a planning replay's plan, else the stage's -- its projections resident or streamed)
+    const auto* metadata = MetaOperatorPlanningScope::current();
+    const auto selected = StageResourcePlanScope::current();
+    const auto* plan = metadata ? &metadata->plan() : selected.get();
+    TORCH_CHECK(plan, "LTX text load requires its selected projection representation");
+    const bool projections_resident = plan->linear_output_tile == 0;
     const DeclaredWeightFill fill(device, "ltx-text", DeclaredWeightFill::Covers::stage,
-                                  DeclaredWeightFill::Key::tenant, declared != nullptr);
+                                  DeclaredWeightFill::Key::tenant);
 
     auto cfg = Gemma3EncoderImpl::config_from(gemma_f);
     { MetaAllocationTracePause pause; gemma = register_module("gemma", Gemma3Encoder(cfg)); }
@@ -276,10 +280,6 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
                                  " inputs but the encoder produces " +
                                  std::to_string(cfg.hidden * (cfg.layers + 1)));
 
-    const auto* metadata = MetaOperatorPlanningScope::current();
-    const auto selected = StageResourcePlanScope::current();
-    const auto* plan = metadata ? &metadata->plan() : selected.get();
-    TORCH_CHECK(plan, "LTX text load requires its selected projection representation");
     const auto make_projection = [&](const std::string& key, nn::Linear& linear, bool registered) {
         const auto entry = proj_f.get(key + ".weight");
         FB_CHECK_REASON(entry && entry->shape.size() == 2, ::foxburrow::ErrorReason::ModelUnusable,
@@ -294,7 +294,7 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
             for (auto* tensor : {&linear->weight, &linear->bias}) {
                 const auto source = proj_f.materialize_ready(key + (tensor == &linear->weight ? ".weight" : ".bias"), dtype);
                 if (device.is_meta()) bind_inference_tensor(*tensor, torch::empty(fb::weight_sizes(source), source.options().device(torch::kMeta)));
-                else if (plan->linear_output_tile > 0) bind_inference_tensor(*tensor, source);
+                else if (!projections_resident) bind_inference_tensor(*tensor, source);
                 else {
                     bind_inference_tensor(*tensor, torch::empty(fb::weight_sizes(source), source.options().device(device)));
                     PinnedStagingRing::instance().copy_h2d(tensor->mutable_data_ptr(), source.const_data_ptr(), fb::weight_bytes(source),
@@ -302,7 +302,7 @@ void LtxTextEncoderImpl::load(const WeightSource& gemma_f, const WeightSource& p
                 }
             }
         };
-        if (device.is_meta() && plan->linear_output_tile > 0) { MetaAllocationTracePause pause; install(); }
+        if (device.is_meta() && !projections_resident) { MetaAllocationTracePause pause; install(); }
         else install();
     };
     make_projection(base, video_aggregate_embed, true);

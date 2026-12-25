@@ -67,8 +67,8 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <map>
 #include <future>
+#include <map>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -888,11 +888,13 @@ torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std:
             const auto up_entry = source.get(part.stem + ".lora_up.weight");
             if (!down_entry && !up_entry) continue;   // (this LoRA leaves the part alone)
             if (!down_entry || !up_entry || down_entry->shape.size() != 2 || up_entry->shape.size() != 2 ||
-                down_entry->shape[1] != in || up_entry->shape[0] != part.rows || up_entry->shape[1] != down_entry->shape[0])
-                throw std::runtime_error("MOSS full-precision LoRA " + source.path().string() + " does not fit " + part.stem);
+                down_entry->shape[1] != in || up_entry->shape[0] != part.rows ||
+                up_entry->shape[1] != down_entry->shape[0])
+                throw std::runtime_error("MOSS full-precision LoRA " + source.path().string() + " does not fit " +
+                                         part.stem);
             const auto rank = down_entry->shape[0];
             // (as the run makes them: uploaded as stored, then at fp32; on Meta, from the headers)
-            const auto stored = [&](const auto& entry) { return safetensors_dtype_to_torch(entry->dtype); };
+            const auto stored = [](const auto& found_entry) { return safetensors_dtype_to_torch(found_entry->dtype); };
             auto [found, first] = downs.try_emplace({index, part.stem});
             auto& held = found->second;
             if (first) {
@@ -917,6 +919,8 @@ torch::Tensor full_precision_rows(const MossFullPrecisionFiles& full, const std:
                       .to(torch::kFloat32);
             rows.narrow(0, lo - r0, hi - lo)
                 .addmm_(up, held.down, 1.0, strength * held.alpha / static_cast<float>(rank));
+            // (the part's last rows merged: its down is done -- a single-chunk module holds one at a time, as before)
+            if (hi == part.row0 + part.rows) downs.erase(found);
         }
     }
     return rows;
@@ -976,7 +980,8 @@ void merge_module(nn::LinearImpl& linear, const MossBakeModule& m,
                 if (lo >= hi) continue;
                 auto target = rows.narrow(0, lo - r0, hi - lo);
                 if (rotated[i].defined())
-                    target.addmm_(up(f->B.narrow(0, lo - first, hi - lo)).to(torch::kFloat32), rotated[i], 1.0, f->scale);
+                    target.addmm_(up(f->B.narrow(0, lo - first, hi - lo)).to(torch::kFloat32), rotated[i], 1.0,
+                                  f->scale);
                 else if (f->D.defined())
                     target.add_(rotate_rows(up(f->D.narrow(0, lo - first, hi - lo)), m.in), f->scale);
             }

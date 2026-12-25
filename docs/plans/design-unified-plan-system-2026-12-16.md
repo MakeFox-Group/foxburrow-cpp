@@ -5618,6 +5618,21 @@ E53's per-load diagnostic and the H2D tally, three audits), build id 26e62d46c6d
 0 error lines at start. Deployed now rather than later: P3's settling and E53's contended-load attribution both
 want one long run on one build. P3's window and p3c.py's start move here. No restart unless a real defect needs one.**
 
+- [ ] **E59** (FOUND 12-24 22:2x, the defect watch's line of 21:41:58) **h3_vae_decode keeps more than its plan
+  declares: undeclared=1.** Three runs on build d435c159 (4ba682d1, deployed 21:04): "op=h3_vae_decode ... to_end=2
+  run_only=2 kept_peak_mib=3228.0 ... undeclared=1 declared_kept_mib=3224.2" (21:41:58, input latent [1, 24, 142, 44,
+  26], 704x416), the same at 21:48, and 1,955.4 against 1,954.0. Every earlier h3_vae_decode run today exact (3,270.7 =
+  3,270.7 and 3,297.5 = 3,297.5 on 7903bb5d, 19:22; 826.9 = 826.9 on this build at 21:15); every plan a full trace
+  at its exact size (outcome=trace) -- not a template's evaluation. The video VAE's load is unchanged (the same
+  2,666 MiB slot, 705 copies on the fill stream). The kept class counts the blocks the pool CARVES for kept instances
+  (cuda_arena.cpp note_pool_block: past the term only if a kept instance is carved larger than its ask, or freed and
+  asked again larger); 1.4-3.8 MiB over with two kept instances. The run said no more: E35's past-term attribution
+  named only the off-program class. DIAGNOSTIC (aae80d5f): one PastTerm mechanism for both declared classes -- the
+  allocation's tenant, lifetime, ask and carved block, the class's carve against its term, its native callers
+  (kept_by=[...] kept_callers=[...] beside off_program_by); deployed with E57's Qwen3 text (built, audited). Commits
+  between the exact build and this one: E55 (the H3 VAE's slot through DeclaredWeightFill), E56 (transfer_prepared_
+  tensor's Meta case now meta_upload, every family's Meta replay), E57 (LTX text), E58 (MOSS merge) -- under audit
+  for the cause beside the diagnostic.
 **P3 READING 12-24 21:13 local (glucose on 4ba682d1, build d435c159, since 21:04 -- 9 minutes, store cold).** GET
 /api/v1/plan: settle_checks 56, differences 0, refusals 0, errors 0; offset_checks 59, offset_errors 0; failures 0;
 run_verify 0 answers / 0 misses. Log since 21:04: 0 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0

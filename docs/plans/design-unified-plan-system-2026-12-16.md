@@ -5741,6 +5741,14 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     now the operand itself, so no comparison downstream meets an opaque node. LOW: "nothing is asked of it" -- S9
     still settles the frame view; reworded (every flag provable at every size, so no guard). NITs: the aliasing
     comment says index_select always allocates; this entry's times corrected.
+  - **AUDIT of c1251270 (sonnet, 03:3x): the fold is sound -- no CRITICAL/HIGH/MEDIUM.** It read every writer of
+    a symbol's bounds (add_symbol appends; restore replaces the pool and clears the range cache), every evaluation
+    path (PlanVariant::evaluate calls check_bindings first; the store loads a template only for the same build id),
+    atom ranges [0, kMax] and the sentinel's full range (fold nothing wrongly), and found nothing that
+    pattern-matches Min/Max outside the pool. The full rules check passed on c1251270 (480 trees at every binding,
+    480 guards proved). LOWs fixed: a deterministic case in plan_rules_check pins the folds (arange's length is x,
+    max(0, x) is x, min(x, 1) is 1, overlapping ranges do not fold); the comment says a fold may give a constant
+    (a plain Dim). NITs fixed: the ranges are read once into locals; equal one-value ranges fold to the first operand.
   - **THE REMAINING REAL BRANCHES, computed (decode_window_frames at 121 frames, bf16, 1 GiB windows; latent h x w =
     hw):** stage 0 res and up 1 and stage 2 res run whole below hw 32,768 / 8,192 / 8,456 (never windowed at served
     sizes); up 3 windows above hw 1,057, res 4 and up 5 above 1,074, res 6 above 1,083; up 7, res 8 and the pixel

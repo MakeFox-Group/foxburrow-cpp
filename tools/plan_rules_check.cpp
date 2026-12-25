@@ -644,6 +644,18 @@ void check_expressions(int trials) {
     next_tree:;
     }
     std::printf("expressions: %d trees at every binding, %d guards proved\n", trees, guards);
+    // min / max fold where the operands' ranges decide them (E60's audit: arange's max(0, end - start) of a positive
+    // length is the length, so a view of the gathered piece compares the same node as its target)
+    plan::ExprPool pool;
+    const auto x = pool.symbol(pool.add_symbol({"x", 2, 9})), top = pool.symbol(pool.add_symbol({"top", 2, 6}));
+    const auto zero = pool.constant(0), one = pool.constant(1), big = pool.constant(100);
+    const auto length = pool.ceildiv(pool.sub(pool.add(top, x), top), one);
+    if (length != x) fail("expressions: (top + x) - top over 1 is not x itself");
+    if (pool.max(zero, length) != x) fail("expressions: max(0, x) did not fold to x (x >= 2)");
+    if (pool.min(x, big) != x || pool.max(big, x) != big) fail("expressions: min / max against a larger constant");
+    if (pool.min(x, one) != one) fail("expressions: min(x, 1) did not fold to 1 (x >= 2)");
+    if (pool.max(x, top) == x || pool.max(x, top) == top) fail("expressions: max of overlapping ranges folded");
+    std::printf("expressions: the range folds of min / max hold\n");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

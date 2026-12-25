@@ -285,20 +285,23 @@ ExprId ExprPool::align_up(ExprId a, std::int64_t to) {
 // (min and max fold when the operands' ranges decide them: every evaluation's bindings lie inside the symbols'
 // bounds, check_bindings, so an operand whose whole range lies at or below the other's is the min at every binding
 // -- arange's max(0, end - start) of a positive length is the length itself, never a node a comparison cannot
-// see through: E60's audit)
+// see through: E60's audit. Equal one-value ranges fold to the first operand, the same value. A fold may give a
+// constant -- min(x, 1) is 1, a symbol being at least 2 (S3) -- and the Dim that holds it is then a plain number.)
 ExprId ExprPool::min(ExprId a, ExprId b) {
     if (a == b) return a;
     if (is_const(a) && is_const(b)) return constant(std::min(const_value(a), const_value(b)));
-    if (range(a).hi <= range(b).lo) return a;
-    if (range(b).hi <= range(a).lo) return b;
+    const auto ra = range(a), rb = range(b);
+    if (ra.hi <= rb.lo) return a;
+    if (rb.hi <= ra.lo) return b;
     return intern(ExprOp::Min, 0, {std::min(a, b), std::max(a, b)});
 }
 
 ExprId ExprPool::max(ExprId a, ExprId b) {
     if (a == b) return a;
     if (is_const(a) && is_const(b)) return constant(std::max(const_value(a), const_value(b)));
-    if (range(a).hi <= range(b).lo) return b;
-    if (range(b).hi <= range(a).lo) return a;
+    const auto ra = range(a), rb = range(b);
+    if (ra.hi <= rb.lo) return b;
+    if (rb.hi <= ra.lo) return a;
     return intern(ExprOp::Max, 0, {std::min(a, b), std::max(a, b)});
 }
 

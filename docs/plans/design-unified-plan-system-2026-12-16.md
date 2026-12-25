@@ -5987,6 +5987,16 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     left its twin, and the twin's trace names that allocation's operator and callers. The run trace now marks a
     growth with a `g` line (a granule-rounded growth's block is larger than its ask, so the bytes alone could not
     tell it from a larger block reused: audit 2 of the tool).
+  - AUDITS of the [pool-growths] / `g` / replay work: bf2eca39 (two MEDIUM: a region's block got a `g` and no count;
+    --growths printed block bytes where [pool-growths] prints the ask; five LOW, one NIT), all fixed in a7373f05;
+    its re-audit (one LOW: a dead branch; three NITs), fixed in b02fea15; its re-audit (two NITs: the incomplete
+    line now says how many it listed; a comment), fixed in ed41c1ec; its audit: no findings.
+  - DEPLOYED 12-25 09:31:06 to glucose: ed41c1ec (build id 385cfc1d6f8bde96, MainPID 2373944), answering 09:31:15;
+    rules check 0 failures. The traced boot (09:14:02-09:31:06) ended: plan_trace_dir is off. Its traces stay in
+    /tmp/fb_trace_e45 (tmpfs, 2.2 GB) as the twins for the next [pool-growths] line: the i2v 960x960x121 runs are
+    testset-637221a2...-0~8.0#8.cuda1.run.trace and testset-1b56e6a1...-1~23.0#8.cuda1.run.trace (cuda1), and
+    testset-1b56e6a1...-0~17.0#8.cuda0.run.trace (cuda0). The P3 window restarts at 09:31; the defect watch is
+    re-armed (it had matched 09:04:18's overdraft and exited).
   - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks

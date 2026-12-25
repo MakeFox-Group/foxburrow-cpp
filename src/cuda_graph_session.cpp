@@ -261,6 +261,33 @@ struct CudaGraphSession::Impl : fb::VmmSpace::DeferredRelease {
 
 void CudaGraphSession::RetireImpl::operator()(Impl* state) const noexcept { Impl::retire(state); }
 
+std::size_t CudaGraphSession::library_workspace_bytes() {
+    return std::max(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
+}
+
+namespace {
+// E40: the session stream's BLAS workspace made now, with the allocator routed to the session's pool and the
+// session's stream current: before anything else of the session's, so it grows a block of its own where a plan
+// simulates it, instead of taking whichever free block its first BLAS call finds (a GEGLU block, LoRA jobs
+// 12-23..12-25). Once a session; a pool that grew otherwise than library_workspace_bytes is said, never silent.
+void make_library_workspace(CudaGraphSession& session, bool& made) {
+    if (made) return;
+    made = true;
+    const auto sum = [](const std::vector<std::size_t>& sizes) {
+        std::size_t total = 0;
+        for (const auto size : sizes) total += size;
+        return total;
+    };
+    const auto before = sum(session.pool_block_sizes());
+    (void)at::cuda::getCurrentCUDABlasHandle();
+    (void)at::cuda::getCUDABlasLtWorkspace();
+    const auto grew = sum(session.pool_block_sizes()) - before;
+    if (const auto expected = fb::align_up(CudaGraphSession::library_workspace_bytes()); grew != expected)
+        spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B, its plans simulate {} B: "
+                     "the plan and the run place it differently", grew, expected);
+}
+}  // namespace
+
 CudaGraphSession::CudaGraphSession(int device)
     : impl_(new Impl(*fb::FbCudaAllocator::instance().arena(device),
                      static_cast<c10::DeviceIndex>(device))) {}
@@ -435,32 +462,7 @@ std::size_t CudaGraphSession::pool_block_count() const noexcept {
     return impl_->arena.pool_block_count(impl_->pool);
 }
 
-std::size_t CudaGraphSession::library_workspace_bytes() {
-    return std::max(at::cuda::getChosenWorkspaceSize(), at::cuda::getCUDABlasLtWorkspaceSize());
-}
 
-namespace {
-// E40: the session stream's BLAS workspace made now, with the allocator routed to the session's pool and the
-// session's stream current: before anything else of the session's, so it grows a block of its own where a plan
-// simulates it, instead of taking whichever free block its first BLAS call finds (a GEGLU block, LoRA jobs
-// 12-23..12-25). Once a session; a pool that grew otherwise than library_workspace_bytes is said, never silent.
-void make_library_workspace(CudaGraphSession& session, bool& made) {
-    if (made) return;
-    made = true;
-    const auto sum = [](const std::vector<std::size_t>& sizes) {
-        std::size_t total = 0;
-        for (const auto size : sizes) total += size;
-        return total;
-    };
-    const auto before = sum(session.pool_block_sizes());
-    (void)at::cuda::getCurrentCUDABlasHandle();
-    (void)at::cuda::getCUDABlasLtWorkspace();
-    const auto grew = sum(session.pool_block_sizes()) - before;
-    if (const auto expected = fb::align_up(CudaGraphSession::library_workspace_bytes()); grew != expected)
-        spdlog::warn("[graph-session] the stream's BLAS workspace grew the pool by {} B, its plans simulate {} B: "
-                     "the plan and the run place it differently", grew, expected);
-}
-}  // namespace
 
 std::vector<std::size_t> CudaGraphSession::pool_block_sizes() const {
     return impl_->arena.pool_block_sizes(impl_->pool);

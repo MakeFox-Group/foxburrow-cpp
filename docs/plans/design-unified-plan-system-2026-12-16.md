@@ -5463,7 +5463,7 @@ and its four audits, E49(b) and its NIT, E51), build id 249bd4e8be4eae8f, MainPI
 PASSED, run traces off (conf plan_trace_dir removed). No restart from here unless a real defect needs one: P3's
 items read their traces settle over hours of this build. P3 window start for p3c.py: 2026-12-24T23:32 UTC.**
 
-**DEPLOY 12-24 18:1x local -- THE UNDISTURBED RUN (again): glucose on 8f9ab715's code (E53 with its six audits,
+**DEPLOY 12-24 18:14 local (00:14 UTC) -- THE UNDISTURBED RUN (again): glucose on 8f9ab715's code (E53 with its six audits,
 E54 with its audit), run traces off (conf plan_trace_dir removed). P3's window starts here; p3c.py's start moves
 to this deploy's UTC time. No restart unless a real defect needs one.**
 

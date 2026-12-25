@@ -4332,6 +4332,33 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   streams a lane thread (main.cpp), and a capture stream is a third. To settle first: whether the cuBLASLt
   workspace is a second allocation or shares the cuBLAS one at equal sizes (LibTorch 2.13's
   getCUDABlasLtWorkspace), so the simulation makes exactly the allocations the run makes.
+  SETTLED AND WRITTEN 17:2x-17:4x: (a), generalised. PyTorch's CublasHandlePool.cpp (main, read 17:2x; LibTorch
+  2.13 has its clearCublasWorkspacesForStream, so it is main's code, not 2.9's): with workspace caching the
+  cuBLASLt workspace shares the cuBLAS one by default (`unified = env unset || env true`), one allocation of the
+  larger size, keyed (handle, stream), freed by clearCublasWorkspacesForStream. A standalone LibTorch probe could
+  not run on glucose (the daemon holds the cards: CUDA out of memory at context creation), so the figure is not
+  assumed: it is MEASURED ONCE AT BOOT. The code: CudaGraphSession makes its stream's BLAS workspace
+  (getCurrentCUDABlasHandle + getCUDABlasLtWorkspace) as its pool's first allocation, at the first run_in_pool or
+  with_pool_warmup (make_library_workspace); measure_library_workspace (the lanes' warm-up, once a process,
+  before any plan) runs a throwaway session and keeps its pool growth; library_workspace_bytes() is that figure
+  (LibTorch's rule only when the boot could not measure, said at warning; only the boot's session stores it, so no
+  plan of a process sees it change -- a mid-process change would set stored LTX templates against fresh traces,
+  R4, the re-audit's MEDIUM). The plans: simulated_session_workspace (train_stages.cpp) makes the held allocation
+  first in the SDXL and Anima training graph pools (both families share run_segment_steps' session), and LTX's
+  graph alternative adds the figure to graph_storage_bytes beside its eager pool. The training plans' term beside
+  the pool (graph_storage = pool + library_workspace_bytes) is gone. AUDITS: CRITICAL (a use before declaration,
+  ccf5d3e6), HIGH (the unified assumption: answered by the boot measurement), MEDIUMs (the term counted twice:
+  removed from graph_storage_bytes; the mid-process figure: the boot measurement), LOWs and NITs (warning wording,
+  placement, comments): fixed in 094d7294, ccf5d3e6, 31d4e8bd, cfce3780, e82e4f97.
+- [ ] **E61** (FOUND 12-25 17:3x, the E40 re-audit; PRE-EXISTING) **a training graph plan still counts the operators'
+  library workspace beside its pool in admission.** StageResourcePlan::workspace_bytes() adds
+  library_workspace_bytes (the largest operator workspace, MetaOperatorPlanningScope's running max) to every plan
+  without workspace_reuse_bytes -- the SDXL and Anima graph plans among them -- though those workspaces are Meta
+  allocations of the replay, inside the simulated pool already (meta_operator_plan.cpp note_workspace;
+  attention_plan.cpp's comment). Over-funding only (a larger card asked, never a defect at run time), but not the
+  exact plan. The field is also the run's workspace bound for library operators (reduction_plan.cu's guard reads
+  it), so it cannot simply be zeroed: the admission term and the run's bound are to be told apart. Next after E40's
+  deploy.
 - [x] **E41** (CLOSED 12-24 18:2x: the prepared-input rule carried the day's readings -- every H3 keyframe and dit-sample run after E49(b) / E54 proves with its prepared arrivals filed Kept (to_end_inputs 1 and 4, run_only == to_end - to_end_inputs), and no served run overdrew a kept term after E49(b)'s pad copy was fixed) (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
   nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
   1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region

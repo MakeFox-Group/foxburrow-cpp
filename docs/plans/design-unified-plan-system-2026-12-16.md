@@ -5659,6 +5659,46 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
   (borrowed_tail_peak_mib); LOW -- off_released_bytes is the span the release gave back (said); NIT -- the term
   read once. FIXED 65a66c08. DEPLOYED 12-24 22:39 (build 7bc26e85, full plan_rules_check PASSED, 0 [error] at
   start), with E57's Qwen3 diffusion text (2ac817c0) and the kept-class attribution; the defect watch re-armed.
+- [ ] **E60** (FOUND 12-25 02:24, the prod monitor's sweep of glucose's [error] lines; build 7bc26e85 -- the
+  first discard since 22:39) **ltx_vae_decode, 504x576, 121 frames, tile 0, tail 0: "template discarded ... variant
+  limit: variant 9 (the limit is 8)", both cards (02:23:59).** The nine variants split on: a guard at
+  foxburrowd+0x138d93e (variants 1-5, 7), one at +0x138d45f (2, 3, 6), one at +0x1397b0d (6), a guard at rule
+  aten::clone (1, 2), and "loop ltx_upsample_by_time runs 1 passes; its bodies serve 2" / "runs 4 passes; its bodies
+  serve 3". addr2line on the running binary: +0x138d93e is causal_conv (ltx_vae.cpp, pad_t inlined), +0x138d45f is
+  crop_frames_in_place (video_frames.hpp), +0x1397b0d is LtxVideoVAEImpl::decode (the by-time helpers inlined: the
+  `Dim(frames) <= window` whole-or-windowed tests). The key's spatial sizes are symbols; each new picture size the
+  traffic brought split it again.
+  - **CAUSE, three source defects against §5.2a's own rules (no compiler change is needed):**
+    (1) **pad_t read a window's frames plainly** (`fb::raw_size(x, 2)`: "pins the template to this value"). The file's
+    rule was "the time axis is a constant of the key", true of the whole clip, false of a WINDOW: upsample_by_time
+    hands expand -> causal_conv -> pad_t a window whose length is a formula of H and W (decode_window_frames: 1 GiB
+    over a frame's bytes), so every picture size whose window length differed failed guard 45 -- five of the eight
+    splits. LtxVaeUpsampleImpl::forward did the same on tail_by_time's windows (`raw_size(y, 2)`).
+    (2) **upsample_by_time and pixels_by_windows made their result in the first window** (`if (w.first) result =
+    fb::empty(...)`), which §5.2a's E20 amendment forbids: "A loop's output is made before the loop, never by its
+    first pass (a first pass that allocates what no other does is a head pass, and one more exact count)". The
+    window loops run 2-4 passes at these sizes, so each count was a variant of its own (the "bodies serve 2 / 3"
+    splits). E20 moved decode_tiled's result before its loops; these two helpers were missed.
+    (3) **crop_frames_in_place returned early when the asked size equalled the grid's** (`out_height == h &&
+    out_width == w`). `out_height` is a symbol of its own (ltx_resource_plan.cpp:554, `tiling_request.size(
+    "out_height", ...)`), so the test is a guard between two symbols whose outcome follows whether the request is a
+    multiple of 32 (576 is, 504 is not): a cut that only removes the grid's surplus deciding the program -- E20's
+    rule for pads ("a pad that only aligns never decides").
+  - **FIX WRITTEN 12-25 02:4x (one commit, ltx_vae.cpp + video_frames.hpp).** pad_t and Upsample::forward read the
+    frames as Dims (fb::dim, fb::narrow); pad_t's `frames == 0` early return is dropped (no caller passes an empty
+    clip or window, and an empty one now fails at its first narrow instead of being passed through); upsample_by_time
+    makes its result before the loop from the conv's own geometry (out channels = conv rows / (st x sh x sw), frames
+    x st less the invented one, H x sh, W x sw); pixels_by_windows makes its result before the loop from x's sizes and
+    the caller's per-axis picture scales (kPatch for pixels_by_time; the last stage's sh, sw x kPatch for
+    tail_by_time); the crop always runs (a size on the grid moves each frame onto itself: one frame's clone and copy
+    per frame, ~3 GB of traffic at 1920x1088x121, ~2 ms on the 5090). DUPLICATION: decode_tiled's hand-written
+    "window decoded to ..." check and the two new copy sites share one helper, require_piece_fits(what, made, into)
+    (element type and every size, compared as formulas: equal ones proven, so no guard -- copy_ would cast or
+    broadcast silently). The remaining split sources are real branches: the whole-or-windowed tests per stage
+    (+0x1397b0d) and the clone rule's guard; each is one variant boundary, and with the window counts now served by
+    one middle (§5.2a: a middle serves every count with the head and tail) they no longer multiply.
+  - TEST (owed): deploy to glucose; ltx_vae_decode at sizes on and off the grid (the traffic's own) must read 0
+    discards, its variant count per key small and stable, settle differences 0; plan_rules_check passes.
 **P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET
 /api/v1/plan: settle_checks 4,469, differences 0, refusals 0, errors 0; offset_checks 4,498, offset_errors 0;
 failures 0; run_verify 53 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 plan-proof,

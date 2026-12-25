@@ -21,16 +21,19 @@
 namespace foxburrow {
 
 // frames: [T, 3, H, W], contiguous. Returns [T, 3, out_height, out_width] over
-// the same storage (frames itself when the size is already that, or when
-// either target is 0). The caller must not read `frames` afterwards. The sizes
-// are Dims (a plan's trace: the decode's; T is its key's constant), the frames
-// one repeat (each frame's piece is made and freed alike).
+// the same storage (frames itself when either target is 0). The caller must not
+// read `frames` afterwards. The sizes are Dims (a plan's trace: the decode's; T
+// is its key's constant), the frames one repeat (each frame's piece is made and
+// freed alike). A size already on the grid is moved too, each frame onto
+// itself: whether the asked size equals the grid's is a guard between two
+// symbols, and a cut that only removes the grid's surplus never decides (§5.2a,
+// E20's rule for pads; E60: the early return split the decode's variants).
 inline torch::Tensor crop_frames_in_place(const torch::Tensor& frames, const plan::Dim& out_height,
                                           const plan::Dim& out_width) {
     if (fb::rank(frames) != 4) throw std::logic_error("crop_frames_in_place: expected [T, C, H, W]");
     const auto count = fb::raw_size(frames, 0);
     const auto channels = fb::dim(frames, 1), h = fb::dim(frames, 2), w = fb::dim(frames, 3);
-    if (out_height <= 0 || out_width <= 0 || (out_height == h && out_width == w)) return frames;
+    if (out_height <= 0 || out_width <= 0) return frames;
     if (out_height > h || out_width > w)
         throw std::logic_error("crop_frames_in_place: the target is larger than the frames");
     if (!fb::is_contiguous(frames)) throw std::logic_error("crop_frames_in_place: frames must be contiguous");

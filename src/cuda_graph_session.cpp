@@ -296,7 +296,9 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
     (void)at::cuda::getCurrentCUDABlasHandle();
     (void)at::cuda::getCUDABlasLtWorkspace();
     const auto grew = sum(session.pool_block_sizes()) - before;
-    if (grew == 0) {
+    if (static std::atomic<bool> said{false}; grew == 0) {
+        // (once a process: every session after it would say the same)
+        if (said.exchange(true, std::memory_order_relaxed)) return;
         spdlog::warn("[graph-session] the stream's BLAS workspace did not grow the session's pool (it exists already, "
                      "or LibTorch's workspace caching is off): its plans simulate {} B the pool does not hold",
                      CudaGraphSession::library_workspace_bytes());
@@ -319,9 +321,13 @@ void make_library_workspace(CudaGraphSession& session, bool& made) {
 }  // namespace
 
 void CudaGraphSession::measure_library_workspace() noexcept {
-    static std::once_flag once;
+    // (one attempt a process, by the first lane to warm up: a failure is said once and the rule kept for good --
+    //  the other lanes do not retry, so the figure cannot appear later; a lane that arrives while the first is
+    //  measuring goes on, its plans not yet asked)
+    static std::atomic<bool> attempted{false};
+    if (attempted.exchange(true, std::memory_order_relaxed)) return;
     try {
-        std::call_once(once, [] {
+        [] {
             // (a session needs the card's driver for a moment, as the training segment's does)
             std::unique_ptr<CudaGraphSession> session;
             for (int attempt = 0; attempt < 500 && !(session = try_create()); ++attempt)
@@ -334,8 +340,10 @@ void CudaGraphSession::measure_library_workspace() noexcept {
             measuring = true;
             const auto done = c10::make_scope_exit([] { measuring = false; });
             session->on_capture_stream([&] { session->run_in_pool([] {}); });
-            (void)session->retire_now();   // (false: its deferred retirement frees it)
-        });
+            // (false: another capture holds the gate, unlikely at boot; its deferred retirement frees the pool and
+            //  the workspace then, held meanwhile through the boot's memory measurement)
+            (void)session->retire_now();
+        }();
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[graph-session] the stream's BLAS workspace could not be measured ({}): plans take "

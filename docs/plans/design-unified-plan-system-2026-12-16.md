@@ -5776,6 +5776,27 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 05:13 local (glucose on a09e2601 since 03:22:50, 1.8 h, undisturbed; store cold, as the
+build id changed).**
+- GET /api/v1/plan: settle 2,172 checks, 0 differences, 0 refusals, 0 errors. Offsets 2,217, 0 errors. Failures 0.
+  run_verify 108 answers, 0 misses, 0 unsettled.
+- Log since 03:22:50: 0 discards, 0 [error], 0 undeclared, 0 overdrawn, 0 over plan, 0 plan-proof, 0 commit
+  refused.
+- Answers: trace 1,652, template+verify 1,977, template 218, template+check 204, template+run 108.
+- Full traces per hour, the hour to 04:13 then the hour to 05:13 (R3 share of runs in brackets):
+  - vae_decode 1,199 then 379 (6.2%, 4.5%); vae_encode 303 then 73; denoise_base 39 then 14; denoise_hires 21
+    then 11; text_encode 22 then 8. These are falling as R3 coverage fills.
+  - ltx_vae_decode 35 then 23; ltx_dit_sample 7 then 8; ltx_connect, ltx_text_encode 3 then 0.
+  - h3_*: 4 to 11 an hour each, flat at low traffic.
+  - moss_vae_decode 123 then 182, moss_hires_encode 62 then 84, moss_text_encode 20 then 67, moss_dit_sample 29
+    then 75. These rose because MOSS traffic doubled in the second hour (moss_vae_decode 2,098 then 4,457 runs),
+    and new shapes are reaching a cold store. The per-run rates are 1.5% to 6.8% R3.
+  - rrdb 184 then 154 (6.6%, 8.5% R3). Still high: its R3 coverage is still filling.
+- Template answer shares: tagger 100%, moss_dit_sample 95%, ltx_text_encode 82%, ltx_connect 86%, moss_init_latent
+  74%, vae_decode 41%, rrdb 42%, ltx_vae_decode 34%, text_encode 6%, h3_vae_decode 0% (84 then 119 runs, each a
+  new key so far).
+- Verdict: every op shows 0 discards and settle is clean. Traces are not settled yet, because the store restarted
+  cold at 03:22. Items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN; the next reading compares the hour to 06:13.
 **P3 READING 12-25 01:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 2.5 h, undisturbed).** GET
 /api/v1/plan: settle_checks 4,469, differences 0, refusals 0, errors 0; offset_checks 4,498, offset_errors 0;
 failures 0; run_verify 53 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 plan-proof,

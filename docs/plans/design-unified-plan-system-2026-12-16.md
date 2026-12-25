@@ -5931,6 +5931,12 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     microsecond figure, the header says the count expects no `cached`, and the design cost line gives 568.
   - DEPLOYED 12-25 07:28:01 to glucose: c771fe74 (build id 5620a3797fc3ab81, MainPID 2128546). Rules check 0
     failures. The P3 window restarts at 07:28 (the store is cold again: new build id).
+  - FIRST CENSUS LINES (08:12, normal runs, no overdraft), for example "growths=62/441.3MiB, no block that
+    size=4/103.6MiB, past a block that size: too-large=42/36.5MiB live=50/337.4MiB". A normal run's growths pass
+    live and too-large blocks too: a growth in a run the plan's simulation also made passes the same blocks. So an
+    overdraft is read against this baseline (the same op's normal runs), not by whether a state appears. The
+    states that carry a meaning on their own are uncached, pending-events, other-stream and quarantined, and the
+    watch now alerts on those. 0 defects 07:28-08:12; the watch (GNU grep) re-armed.
   - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks

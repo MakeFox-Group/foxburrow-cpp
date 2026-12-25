@@ -5659,6 +5659,25 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
   (borrowed_tail_peak_mib); LOW -- off_released_bytes is the span the release gave back (said); NIT -- the term
   read once. FIXED 65a66c08. DEPLOYED 12-24 22:39 (build 7bc26e85, full plan_rules_check PASSED, 0 [error] at
   start), with E57's Qwen3 diffusion text (2ac817c0) and the kept-class attribution; the defect watch re-armed.
+- E45 READING 12-25 00:3x (the defect watch's line of 12-24 23:42:44, build 7bc26e85 -- E45's first occurrence
+  since its diagnostic): job 35820370's moss_text_encode (cuda0 lane 1, WARM -- no load -- placed beside a busy lane 0,
+  "[0b,1i,2i,3i]"; a LoRA read into RAM just before; answer memo<trace, shadow, plan workspace 274,726,912 B -- E21's
+  same figure) peaked 348,969,984 B: "finished 74,243,072 byte(s) over plan across 190 allocation(s)", 282 growths /
+  332.8 MiB. The ONLY overdraft in 113 moss_text_encode runs on this build. WHAT IT SAYS: (1) the program matched
+  its plan exactly -- [plan-offsets-run] matched 4,878, skipped 0, conflicts 0, unplanned 0, run_only_peak 0, kept
+  3.1, off 0, undeclared 0 (E46's kind -- a departing program -- is NOT this); (2) [pool-refusals] "past a fitting
+  block: none" -- the reuse passed no block it could have taken (not a quarantined, other-stream, pending-events or
+  other-class block); (3) at the overdraft the card's pending frees were 0.0 MiB, 0 retiring spans (pending frees
+  peaked 726.8 MiB over the stage); (4) NOT E59's mechanism: VmmSpace funds an execution span at its asked bytes,
+  never a lent granule run's extent (vmm_space.cpp alloc -> fund_span_locked_(Span{base, bytes}), "the execution
+  plan funds requested tensor bytes") -- the 74 MB are asks. So the run's pool, measuring the same program's
+  instances (a shadow region places them itself), needed blocks the plan's PoolSimulation of that program did not,
+  with every block it could reuse reused at each growth -- the blocks it lacked were LIVE (a later free, or one a
+  concurrent stream's work still holds before it is freed at all) where the simulation had them free. The largest
+  spans held at the overdraft: 48 MiB x2, 32 MiB x2 (E21's W4A8 int8 expansions and their transposes), 11 MiB, 7.76
+  MiB x4. NEXT: which instance outlived its simulated free -- [pool-growth]'s traced listing (each fitting block's
+  state at each growth, live ones named by site) is the reading, and it needs the plan-trace directory on (tmpfs)
+  for a window with concurrent MOSS text runs; a solo twin of the same request for comparison. E45 OPEN.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

@@ -5776,6 +5776,29 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 09:16 local (the window 07:28-09:14 on c771fe74, store cold from the new build id; closed early
+at 09:14:02 by E45's traced reproduction boot).**
+- GET /api/v1/plan, the last snapshot of the window (09:00:35 local): settle 4,260 checks, 0 differences, 0 refusals,
+  0 errors. Offsets 4,290, 0 errors. Failures 0. run_verify 58 answers, 0 misses, 0 unsettled.
+- Log 07:28-09:14: 0 discards, 0 [error], 0 undeclared, 0 overdrawn. ONE execution overdraft (09:04:18,
+  ltx_dit_sample solo on cuda1), which is E45 and is read above with its reproduction.
+- Plan answers in the window, from the [plan] lines (runs, full traces, template share, R3-sent):
+  - moss_dit_sample 749 runs, 138 traces, 82% template (448 R3);
+  - vae_decode 475, 269, 43%;
+  - moss_vae_decode 379, 110, 71%;
+  - moss_text_encode 203, 58, 71%;
+  - rrdb 147, 82, 44%;
+  - moss_init_latent 109, 66, 39%;
+  - ltx_vae_decode 71, 18, 75%;
+  - moss_dit_sample_hires 70, 18, 74%;
+  - moss_hires_encode 66, 44, 33%;
+  - denoise_base 48, 16, 67%;
+  - vae_encode 42, 42, 0%; text_encode 12, 12, 0%;
+  - h3_* 7 to 32 runs each, 25% to 86%;
+  - ltx_dit_sample 21, 6, 71%; ltx_text_encode 32, 2, 94%; ltx_connect 18, 2, 89%.
+- Verdict: 0 discards and a clean settle. The window was the first 1.8 h of a cold store, too short and too cold to
+  show traces settling. Items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN. The next window starts when glucose leaves the
+  traced boot.
 **P3 READING 12-25 07:13 local (glucose on a09e2601 since 03:22:50, 3.8 h).**
 - GET /api/v1/plan: settle 5,339 checks, 0 differences, 0 refusals, 0 errors. Offsets 5,412, 0 errors. Failures 0.
   run_verify 251 answers, 0 misses, 0 unsettled.

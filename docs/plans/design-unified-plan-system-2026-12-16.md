@@ -4310,6 +4310,28 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   0e977a59, 3691aa8b). BUILT (0e977a59; 3691aa8b comments only): ninja_exit=0, plan_rules_check PASSED 0 failures.
   DEPLOYED to glucose 15:18:15 (pid 3077272), after job 35839335 finished; the defect watch re-armed with the
   holder lines. The next SDXL LoRA job reads it.
+  CAUSE FOUND (12-25 17:15-17:16, glucose on 2cc8bf3e, LoRA job 35843690, segment 920..1104, cuda1): the traced
+  growth (40,468,480 B, the 832x1216 shape's GEGLU d/dh) named its holder `41943040@0x23122eec00` (live; the census
+  again 41,943,040 x11 live + 83,722,240 live + 167,444,480 x5 too-large), and that holder's free logged at
+  17:16:08.802: Arena::deallocate <- at::cuda::clearCublasWorkspacesForStream <- CudaGraphSession::retire_now
+  <- the segment's teardown. THE HOLDER IS THE CAPTURE STREAM'S cuBLAS WORKSPACE. LibTorch makes a (handle,
+  stream)'s workspace at its first cuBLAS call (kBlasWorkspaceBytes, 32 MiB, pinned in main.cpp:
+  setChosenWorkspaceSize / setCUDABlasLtWorkspaceSize) through the allocator; the session's stream is new each
+  segment, and its first matmul runs with the allocator routed to the graph pool, so the workspace takes a FREE
+  POOL BLOCK -- a 41,943,040 B GEGLU block, within pool_block_serves' 4x of 32 MiB -- and holds it to the session's
+  retirement. The plan counts the library workspace BESIDE the pool (train_stages.cpp: graph_storage_bytes =
+  graph_pool_bytes + library_workspace_bytes), so the simulation's pool keeps that block free, and each captured
+  shape's GEGLU d/dh that the simulation serves from it grows the real pool instead (one block per shape when the
+  shapes are captured in ascending size; one when largest first: the 12-23 reading's order effect, explained).
+  E40 is a placement defect, not a free-order one: the plan and the run disagree on WHERE the workspace lives.
+  THE FIX (to settle next): the real workspace and the simulated one in the same place. The candidates: (a) mint
+  the capture stream's cuBLAS/cuBLASLt workspaces as the graph pool's FIRST allocations (session start, before the
+  prewarm: the pool empty, so they grow blocks of their own) and simulate the same allocations first in
+  replay_training_plan's pool, replacing the term beside it; (b) mint them outside the graph pool (the lane
+  warm-up's mechanism, gpu_runner.cpp's library_workspace scope) -- but the lane's Workspace band is carved for two
+  streams a lane thread (main.cpp), and a capture stream is a third. To settle first: whether the cuBLASLt
+  workspace is a second allocation or shares the cuBLAS one at equal sizes (LibTorch 2.13's
+  getCUDABlasLtWorkspace), so the simulation makes exactly the allocations the run makes.
 - [x] **E41** (CLOSED 12-24 18:2x: the prepared-input rule carried the day's readings -- every H3 keyframe and dit-sample run after E49(b) / E54 proves with its prepared arrivals filed Kept (to_end_inputs 1 and 4, run_only == to_end - to_end_inputs), and no served run overdrew a kept term after E49(b)'s pad copy was fixed) (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
   nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
   1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region

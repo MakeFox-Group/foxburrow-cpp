@@ -4,7 +4,7 @@
 #include "foxburrow/plan_access.hpp"     // weight_bytes / weight_sizes / weight_storage_bytes
 #include "foxburrow/stage_bus.hpp"       // add_stage_alloc_ms
 
-#include <fmt/format.h>
+#include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <chrono>

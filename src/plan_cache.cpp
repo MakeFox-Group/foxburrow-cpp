@@ -1400,6 +1400,7 @@ void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexc
     try {
         const auto& replay = cursor.replay();
         std::vector<ReplayAllocation> record;
+        const auto started = std::chrono::steady_clock::now();
         // (settle false: every pass replayed -- the settle extrapolation skips settled middle passes even with a
         //  record, which would drop their allocations and shift every ordinal after them)
         const auto result = variant->evaluate(replay.bindings, replay.cuda_index, &record, nullptr,
@@ -1421,8 +1422,11 @@ void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexc
                 pool = a.pool_after;
             }
         }
-        spdlog::info("[plan-growths] owner={} sim={} allocations={} growths={} pool={}:{}", owner, replay.sim, ordinal,
-                     growths, pool, at);
+        // (the replay's time said: it runs on the stage's thread before its claim is released; the list unbounded,
+        //  as [pool-growths]' is -- one entry a growth, said only for a stage that overdrew)
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        spdlog::info("[plan-growths] owner={} sim={} allocations={} growths={} pool={} replay_ms={:.1f}:{}", owner,
+                     replay.sim, ordinal, growths, pool, ms, at);
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[plan-growths] owner={}: the plan's growths could not be replayed: {}", owner, e.what());

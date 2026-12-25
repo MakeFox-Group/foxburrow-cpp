@@ -239,9 +239,12 @@ void settle_run_verification(const StageCursor& cursor, bool completed) noexcept
 // E45: a stage that overdrew its plan (`owner`, its execution) says its plan's own growths beside the run's
 // [pool-growths]: the variant replayed with a record and no settle skip (every pass) at the cursor's bindings and card
 // (StageCursor::replay), the growths of the simulation its offsets were made for -- `[plan-growths] owner=...
-// sim=k allocations=N growths=M pool=B: ord:asked ...`, ordinals counted over that simulation's nonzero allocations
-// as PrivatePool::allocations counts the real pool's (a run-only allocation shifts the real ordinals after it). One
-// replay, only for a stage that overdrew; one that cannot be made is said at warning, never thrown.
+// sim=k allocations=N growths=M pool=B replay_ms=T: ord:asked ...`, ordinals counted over that simulation's
+// nonzero allocations as PrivatePool::allocations counts the real pool's -- which also counts run-only allocations
+// (inputs arriving, off-program work, other threads'), each shifting the real ordinals after it, so the lists are
+// aligned by asked bytes in sequence, not by ordinal alone. One replay, only for a stage that drew past its plan
+// itself (the runner compares the execution's overdraft before and after the stage: a standing claim keeps its
+// overdraft across stages); one that cannot be made is said at warning, never thrown.
 void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexcept;
 // The binding history (<cache dir>/plan_bindings.tsv): the sizes this burrow's jobs have asked of each
 // (family, op, symbol names), with their counts. It does not depend on the build, so a new build, cold in the

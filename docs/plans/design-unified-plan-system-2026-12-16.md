@@ -4367,6 +4367,18 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   exact plan. The field is also the run's workspace bound for library operators (reduction_plan.cu's guard reads
   it), so it cannot simply be zeroed: the admission term and the run's bound are to be told apart. Next after E40's
   deploy.
+  READ 17:4x: StageResourcePlan::workspace_bytes() adds library_workspace_bytes in both branches (beside
+  workspace_reuse_bytes, and in the sum without it). For an EAGER plan that is balanced by the finish
+  (ResourceLiveness::finish / finish_trace: "the one finish subtracts it from the peak once"), so the eager term is
+  not double. The training GRAPH branches never run that finish: SDXL sets graph_storage_bytes from the trace's pool
+  directly and leaves workspace_reuse_bytes 0, so workspace_bytes() takes the sum branch and adds the operators'
+  largest workspace on top of a pool that already holds it; Anima zeroes workspace_reuse_bytes after its
+  finish_body, the same. Subtracting it from the pool is NOT exact (a pool's bytes are its blocks' sizes, not a live
+  peak: the workspace's block may serve other allocations, or a larger block may serve it). THE FIX TO SETTLE: the
+  graph branches' admission figure without the term, the run's bound (library_workspace_bytes, read by the
+  reduction and convolution guards) kept -- either a graph plan's workspace_bytes() excluding it (graph_storage
+  non-zero: everything lives in the pool) or the bound moved to a field of its own. The first touches one
+  accessor every plan reads; its every caller to be read before choosing.
 - [x] **E41** (CLOSED 12-24 18:2x: the prepared-input rule carried the day's readings -- every H3 keyframe and dit-sample run after E49(b) / E54 proves with its prepared arrivals filed Kept (to_end_inputs 1 and 4, run_only == to_end - to_end_inputs), and no served run overdrew a kept term after E49(b)'s pad copy was fixed) (FOUND 12-23 13:2x, the P3 reading below) **a CPU-prepared input kept to its stage's end is funded by
   nobody in a served plan.** Job 35773797, sdxl_vae_encode on cuda1 (the 5080), 12:47:09: img2img, prepared pixels
   1x3x2304x1536 fp16 (20.25 MiB), tile 64, tile batch 2, answered memo<template+check and SERVED at 702.3 MiB (region

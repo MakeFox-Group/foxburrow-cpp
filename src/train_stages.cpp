@@ -1349,6 +1349,15 @@ at::Tensor training_noise(const TrainNoiseSpec& spec, at::IntArrayRef sizes, con
 // Grows the current workspace pool to hold blocks of `sizes`: allocates them
 // all, then releases them into the pool's cache. The same on a card and in a
 // planning replay (see segment_pool_prewarm).
+// E40: a captured training plan's graph session's stream workspace, made in the simulated pool first and held to
+// the replay's end -- as CudaGraphSession makes it, its pool's first allocation, before the segment's state. None
+// without graphs (the lane's stream workspace is made at the lane's warm-up, outside every stage).
+at::Tensor simulated_session_workspace(bool graph) {
+    if (!graph) return {};
+    return at::empty({static_cast<std::int64_t>(CudaGraphSession::library_workspace_bytes())},
+                     at::TensorOptions().device(at::kMeta).dtype(at::kByte));
+}
+
 void prewarm_pool(const std::vector<std::size_t>& sizes, const at::TensorOptions& where) {
     std::vector<at::Tensor> held;
     held.reserve(sizes.size());
@@ -3108,11 +3117,7 @@ std::vector<StageResourcePlan> sdxl_train_segment_plans(const PreparedSdxlWeight
         MetaOperatorPlanningScope operators(card.cuda_index(), plan,
             fb::FbCudaAllocator::instance().workspace_grant(card.cuda_index()));
         const auto meta = at::TensorOptions().device(at::kMeta);
-        // (E40: the graph session's stream workspace, its pool's first allocation, held to its end -- as
-        //  CudaGraphSession makes it before the segment's state)
-        const auto session_workspace = graph
-            ? at::empty({static_cast<std::int64_t>(CudaGraphSession::library_workspace_bytes())}, meta.dtype(at::kByte))
-            : at::Tensor{};
+        const auto session_workspace = simulated_session_workspace(graph);   // (E40: first, held to the end)
         auto device = train::make_meta_state(layout, params.optimizer);
         train::prepare_dora(layout, params.optimizer, device, modules,
                             /*initialise=*/begin == 0 && params.init_lora.empty());
@@ -4688,6 +4693,7 @@ public:
                 const auto modules = train::adapter_modules(
                     train::TrainModules{&*dit, nullptr, nullptr, te ? &*qwen : nullptr}, layout);
                 const auto meta = at::TensorOptions().device(at::kMeta);
+                const auto session_workspace = simulated_session_workspace(graph);   // (E40: first, held)
                 auto device = train::make_meta_state(layout, params.optimizer);
                 train::prepare_dora(layout, params.optimizer, device, modules,
                                     /*initialise=*/begin_ == 0 && params.init_lora.empty());

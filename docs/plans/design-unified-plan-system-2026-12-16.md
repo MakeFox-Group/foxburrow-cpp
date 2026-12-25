@@ -6193,6 +6193,17 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
       size near its ordinal, with its holder).
     - COST: one replay with a record per overdrawn stage (rare; a few ms to a second for the largest programs), on
       the stage's thread after its work, never on a stage that fitted.
+    WRITTEN (18e1e37d). FOUND WHILE WRITING IT, FIXED (62d662a7): the settle extrapolation skips settled middle
+    passes EVEN WITH A RECORD (run_loop's skip reads settle_, not record_), so a record made with the default
+    settle=true lacks those passes' allocations and every ordinal after them shifts -- say_plan_growths and R4's
+    discard diagnosis (diagnose_replays' two records) now replay with settle=false; a difference the skip alone makes
+    stays the settle check's to name (settle_diff, E19). AUDITED in four passes (HIGH = that skip, found first by me;
+    MEDIUM: the tagger's standing claim keeps its overdraft across stages, so every later tag stage would replay --
+    the runner now compares the execution's overdraft before and after the stage; LOWs: the replay's time said
+    (replay_ms), the destructor's read guarded, the baseline taken only for a planned stage, the delta's limits and
+    the ordinal shift stated; NITs: comments) -- all fixed: bdbada81, 69a6d72c, 2cc8bf3e, 62b62f84, 215c0d8a. BUILT
+    (2cc8bf3e; later commits comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose
+    16:28:07 (pid 3235036); the watch catches [plan-growths].
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

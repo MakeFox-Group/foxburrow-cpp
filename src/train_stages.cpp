@@ -707,8 +707,9 @@ void write_preview(const TrainJob& job, const std::string& tag, int sample, int 
 // real pool's blocks the simulation did not grow, E40), traced-not-grown (the
 // sizes an earlier segment found unsimulated that this one's pool never grew:
 // the trace armed for them said nothing), traced-holder-live (the bytes of the
-// traced growths' holders still live at the segment's end: freed only at the
-// session's teardown, their [pool-growth-holder] line then carries its stack).
+// traced growths' holders still live at this read: freed after it -- by the
+// commit, the epoch's save, or (typically) the segment's teardown in
+// leave_card -- their [pool-growth-holder] line carries that free's stack).
 void log_pool_histogram(const char* side, const std::string& job, int begin, int end,
                         const std::vector<std::size_t>& sizes) {
     std::map<std::size_t, int> histogram;
@@ -1758,7 +1759,7 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     try {
         // (the sizes armed at the segment's start that its pool never grew; the run's word was consumed there,
         //  so a comparison that throws leaves nothing stale; a line that cannot be said costs only itself)
-        // (and the traced growths' holders still live: not freed yet, so no [pool-growth-holder] line said them)
+        // (and the traced growths' holders still live at this read: no [pool-growth-holder] line has said them)
         if (session) try {
             const auto traced = session->traced_pool_growth();
             if (!traced.unsaid.empty()) log_pool_histogram("traced-not-grown", job.id(), begin, end, traced.unsaid);

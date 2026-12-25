@@ -5633,6 +5633,22 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
   between the exact build and this one: E55 (the H3 VAE's slot through DeclaredWeightFill), E56 (transfer_prepared_
   tensor's Meta case now meta_upload, every family's Meta replay), E57 (LTX text), E58 (MOSS merge) -- under audit
   for the cause beside the diagnostic.
+  CAUSE (the diagnostic's audit, verified 22:4x in vmm_space.cpp): NOT a regression of those commits -- the plan's
+  kept term is the same 3,224.2 MiB for the same shape on both builds (17:28, 18:07, 18:27 exact). The run's two kept
+  instances (stage_vae_decode's pix and clip, fp16 [1, 3, 962, 704, 416]) are 1,612.10 MiB each; carved through
+  VmmSpace's DONOR path (va_take_locked_: the workspace band cannot extend, the durable band lends WHOLE granules,
+  extent = align_up(bytes, 2 MiB)) each span is 1,614.00 MiB, and note_pool_block filed the span -- 3,228.00 exactly,
+  the +3.8 seen. The comment there claimed "VmmSpace aligns a carve as the arena aligns an ask, 512": true of the
+  band path only. Which path a carve takes depends on where the space finds room (since E55's 10.8 GB LTX DiT slot
+  the durable band is fuller and lends more often), never on the program: no plan can declare it.
+  DESIGN: a class counts what the PROGRAM made the pool hold -- each block filed at its carving ask aligned as the
+  arena aligns one (512, the plan's Meta measure, and the band path's span exactly), given back at that at its
+  release (Carver::filed); the donor's granule tail summed apart (StageRegion::borrowed_tail) and said on the run's
+  line (borrowed_tail_mib) -- a cost of the space's placement, the kind the granule slack figures already carry,
+  never a program term. WRITTEN 4a624586 with the diagnostic audit's fixes (the description cleared before it is
+  made; the terms read only for a declared class; no empty callers list; the comment corrected). The second run's
+  +1.4 MiB (T=583) fits no whole-granule count of its two blocks alone -- the deployed diagnostic names it if it
+  recurs. TO READ: a long h3_vae_decode with undeclared=0 and borrowed_tail_mib > 0 beside it.
 **P3 READING 12-24 21:13 local (glucose on 4ba682d1, build d435c159, since 21:04 -- 9 minutes, store cold).** GET
 /api/v1/plan: settle_checks 56, differences 0, refusals 0, errors 0; offset_checks 59, offset_errors 0; failures 0;
 run_verify 0 answers / 0 misses. Log since 21:04: 0 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0

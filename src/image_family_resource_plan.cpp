@@ -477,7 +477,7 @@ std::vector<SlotTensor> text_layer_layout(const Qwen3Geometry& geometry, c10::Sc
 struct TextStorage {
     // The load's one weight slot, declared ("diffusion-text", E57): the embedding, every layer's tensors in
     // registration order, the norm -- or, with the layers streamed, the embedding and the norm. Named and ordered as
-    // the loaded Qwen3Model's parameters, so the load's walk validates against it.
+    // the loaded Qwen3Model's parameters: the load validates its module walk against it (streamed: those two).
     ModuleLayout loaded, loaded_streamed;
     std::size_t initial_upload = 0;
     std::size_t layer_upload = 0;
@@ -506,13 +506,13 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
     const Shape embedding{geometry.vocabulary, geometry.hidden}, norm{geometry.hidden};
     add_resident("model.embed_tokens.weight", embedding);
     add_resident("model.norm.weight", norm);
-    std::vector<SlotTensor> loaded{{"embed_tokens.weight", dtype, embedding}};
+    std::vector<SlotTensor> loaded{{kQwen3EmbeddingWeight, dtype, embedding}};
     for (int layer = 0; layer < geometry.layers; ++layer)
         for (const auto& tensor : layout)
             loaded.push_back({"layers." + std::to_string(layer) + "." + tensor.name, tensor.dtype, tensor.sizes});
-    loaded.push_back({"norm.weight", dtype, norm});
+    loaded.push_back({kQwen3NormWeight, dtype, norm});
     storage.loaded = tensor_layout(loaded);
-    storage.loaded_streamed = tensor_layout({{"embed_tokens.weight", dtype, embedding}, {"norm.weight", dtype, norm}});
+    storage.loaded_streamed = tensor_layout({{kQwen3EmbeddingWeight, dtype, embedding}, {kQwen3NormWeight, dtype, norm}});
     // Every FP8 tensor's conversion, in the run's order (the layers', each in its registration order: the layout's),
     // in one caching pool: the run converts each in the stage's execution pool, which keeps its freed temporaries'
     // blocks for the next tensor that fits them, so its scratch holds the pool they grow, not one conversion's peak

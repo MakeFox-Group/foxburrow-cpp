@@ -1,7 +1,7 @@
+#include "foxburrow/diffusion_text_model.hpp"
 #include "foxburrow/module_load.hpp"
 #include "foxburrow/resident_layout.hpp"   // DeclaredWeightFill: the text load's one slot
 #include "foxburrow/safetensors.hpp"   // master_from_file
-#include "foxburrow/diffusion_text_model.hpp"
 
 #include "foxburrow/pinned_staging.hpp"
 #include "foxburrow/qwen3_geometry.hpp"
@@ -100,8 +100,8 @@ ComponentLoaded<Qwen3Model> load_diffusion_qwen3(
                     ResidentTensors resident(target);
                     if (streamed) {
                         // (the layers' parameters are the ring's, bound per forward: not the slot's)
-                        resident.add("embed_tokens.weight", model->embed_tokens->weight);
-                        resident.add("norm.weight", model->norm->weight);
+                        resident.add(kQwen3EmbeddingWeight, model->embed_tokens->weight);
+                        resident.add(kQwen3NormWeight, model->norm->weight);
                     } else {
                         resident.module(*model);
                     }

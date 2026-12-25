@@ -6,6 +6,11 @@
 
 namespace foxburrow {
 
+// The loaded Qwen3Model's resident parameters outside its layers, by name: a streamed load's whole slot (its plan's
+// declared layout and the load's validation name them alike).
+inline constexpr const char* kQwen3EmbeddingWeight = "embed_tokens.weight";
+inline constexpr const char* kQwen3NormWeight = "norm.weight";
+
 // A Qwen3 text encoder's sizes (the diffusion families' encoders and the text embedder).
 struct Qwen3Geometry {
     std::int64_t vocabulary = 151936;

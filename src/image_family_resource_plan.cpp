@@ -512,7 +512,8 @@ TextStorage text_storage(const ModelSource& source, const Qwen3Geometry& geometr
             loaded.push_back({"layers." + std::to_string(layer) + "." + tensor.name, tensor.dtype, tensor.sizes});
     loaded.push_back({kQwen3NormWeight, dtype, norm});
     storage.loaded = tensor_layout(loaded);
-    storage.loaded_streamed = tensor_layout({{kQwen3EmbeddingWeight, dtype, embedding}, {kQwen3NormWeight, dtype, norm}});
+    storage.loaded_streamed =
+        tensor_layout({{kQwen3EmbeddingWeight, dtype, embedding}, {kQwen3NormWeight, dtype, norm}});
     // Every FP8 tensor's conversion, in the run's order (the layers', each in its registration order: the layout's),
     // in one caching pool: the run converts each in the stage's execution pool, which keeps its freed temporaries'
     // blocks for the next tensor that fits them, so its scratch holds the pool they grow, not one conversion's peak

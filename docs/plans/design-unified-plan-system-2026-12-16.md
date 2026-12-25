@@ -5336,7 +5336,7 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
 - [ ] **E58** written 2e35e7d1 (21:0x): FullPrecisionDowns -- a module's chunks share each source LoRA part's fp32
   `down` and alpha, uploaded by the first chunk that touches the part; the Meta replay walks the same code, so the
   priced uploads fall with the run's. Building with its audit.
-- [ ] **E58** (OPENED 12-24 20:55, E56's open copy; written below the E57 research) **the merge re-uploads each source LoRA's whole `down` per chunk
+- [x] **E58** (CLOSED 12-24 21:13: written, audited, deployed -- see the 21:13 P3 reading) (OPENED 12-24 20:55, E56's open copy; written below the E57 research) **the merge re-uploads each source LoRA's whole `down` per chunk
   of rows** (full_precision_rows runs per chunk; `down` [rank, in] depends only on the LoRA and the part). Priced
   now (both sides count it); to measure its share of the merge's 11.3 GiB and hoist it to once per module and part.
   OPEN BESIDE IT: the run re-uploads a source LoRA's whole `down` matrix for every chunk of rows
@@ -5604,6 +5604,20 @@ E53's per-load diagnostic and the H2D tally, three audits), build id 26e62d46c6d
 0 error lines at start. Deployed now rather than later: P3's settling and E53's contended-load attribution both
 want one long run on one build. P3's window and p3c.py's start move here. No restart unless a real defect needs one.**
 
+**P3 READING 12-24 21:13 local (glucose on 4ba682d1, build d435c159, since 21:04 -- 9 minutes, store cold).** GET
+/api/v1/plan: settle_checks 56, differences 0, refusals 0, errors 0; offset_checks 59, offset_errors 0; failures 0;
+run_verify 0 answers / 0 misses. Log since 21:04: 0 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0
+plan-proof, 0 [error], 0 slot commits refused. Answers: trace 68, template+verify 17, template 4 -- a cold store's
+first minutes. Every op 0 discards. The undisturbed run of 19:22 was ended by today's E55 / E56 / E57 / E58 deploys
+(20:31, 20:38, 20:50, 21:04), each a real defect's fix, each restarting the store -- so no item settles on this
+window: items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN. DECISION: glucose is left undisturbed from 21:04 for P3's
+settling; E57's last loader (MOSS Qwen3 text) is designed and written meanwhile and deployed with the next defect's
+fix, not alone. Also read in this window: E57 LTX text proven (21:11:20 -- "LOAD_TEXT_ENCODER 'Gemma3-12B-NVFP4...' in
+1113ms, 10.41 GB/s, copies 1161 (1161 on a fill stream)", validated, ltx_text_encode done in 1,361 ms, 0 [error]);
+E58 deployed, the merge's plan still equal to its run (21:07: planned h2d 16,641.2 MiB, measured 16,641.2) but no
+fewer bytes than the same shape before E58 (16,641.2 at 20:03 and 20:30): this model's full-precision source carries
+no LoRAs of its own, so the loop E58 shortened does not run for it -- E58 stays right for a source that does, and
+is closed as written and audited, its saving unmeasurable on glucose's models.
 **P3 READING 12-24 19:13 local (glucose on e573facc = 8f9ab715 since 18:14, 0.9 h, undisturbed).** GET /plan
 settle_checks 1,013, differences 0, refusals 0, errors 0; run_verify 24 answers, 0 misses. Log since 18:14: 0
 discards, 0 execution overdrafts, 0 undeclared, 0 overdrawn, 0 conflicts, 0 plan-proof, 0 [error]; 337 offsets

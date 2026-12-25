@@ -234,13 +234,13 @@ struct StageResourcePlan {
             streaming_ring_bytes), graph_storage_bytes);
     }
     [[nodiscard]] std::size_t workspace_bytes() const {
+        // (E61: a plan whose workspaces live in its graph pool funds them there, not again here -- in either branch)
+        const auto library = workspaces_in_graph_pool ? std::size_t{0} : library_workspace_bytes;
         if (workspace_reuse_bytes)
             return checked_resource_add(
                 checked_resource_add(checked_resource_add(input_copy_bytes,
                     transient_load_bytes), workspace_reuse_bytes),
-                library_workspace_bytes);
-        // (E61: a plan whose workspaces live in its graph pool funds them there, not again here)
-        const auto library = workspaces_in_graph_pool ? std::size_t{0} : library_workspace_bytes;
+                library);
         std::size_t n = input_copy_bytes;
         for (const auto value : {output_bytes, activation_bytes, library, transient_load_bytes})
             n = checked_resource_add(n, value);

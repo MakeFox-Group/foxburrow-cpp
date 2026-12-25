@@ -5206,6 +5206,41 @@ open, each now watched by its diagnostic ([pool-refusals] for a growth's cause, 
   hook's ownership match for split and unsplit cards; the ring's routing and hand-off). NITs kept: the boot's
   synchronize is a second proof (build_hadamard already waits) -- boot-only, kept as the constant's publication
   point; the stream guard spans the pin and the read -- harmless.
+- [ ] **E55** (FOUND 12-24 20:2x, E53's per-load diagnostic on the undisturbed run) **the LTX DiT loads outside any
+  weight slot: 10.8 GB in 6,874 separate allocations, none on the fill stream, at a third of the plan's rate.**
+  READING (build 26e62d46, 19:22-20:22, 128 [load] lines): six loads over 500 MiB under 4 GB/s, ALL the LTX DiT
+  (`sulphur-2-ltx-2.3-distill-nvfp4`, 10,826 MiB): 2.30-3.89 GB/s, "copies 6874 (0 on a fill stream), ring wait
+  11-29 ms event + 0 ms free list" -- the ring and the copy engine idle-fast, the time spent elsewhere; the stage plan
+  priced transfer_ms 2,039 (5.3 GB/s) against 4,932 measured (20:10:39). The day's earlier logs: 1.54-4.46 GB/s on
+  every build. Beside it, a 4,897 MiB UNet into a recarved slot on the other card at 12.40 GB/s with 1,680 of 1,680
+  copies on the fill stream. No [fb-slot] / [weight-fill] line for any LTX DiT load.
+  CAUSE: 66ccecc9 (2026-09-14, "Complete family stage declarations...") removed LtxDiTImpl::load's
+  begin_weight_fill (it was sized by the raw file prefix minus the connectors, a guessed size) and left the include
+  behind; the E29 inventory above lists "the LTX DiT" among the slot users -- WRONG since then. Without the slot
+  every tensor is its own durable-band allocation (the granule cost E29 measured, and the band's VMM work per
+  allocation, which "alloc 0ms" -- the slot's own bracket -- does not time), and fill_stream_holding (E53) never
+  matches a destination, so the copies queue on the lane's stream.
+  DESIGN (owner rule #2 -- the mechanism exists, four times over): the H3 loads already declare their exact resident
+  layout in the plan (resident_load_layouts, from the Meta load) and open the slot at it -- through THREE copies of
+  the lookup (H3VaeLoadScope, and inline in minimax_h3_text.cpp and minimax_h3_dit.cpp) and THREE copies of the
+  layout walk (h3_resource_plan.cpp's Storage, h3_vae_resident_layout, h3_text_resident_layout). ONE of each now,
+  resident_layout.hpp: ResidentTensors / resident_layout(module, device) -- parameters, buffers, each linear's loose
+  pre-quantisation scale and LoRA factors, each storage once, only tensors on the load's device (a host-side member
+  is never the slot's; the plan's Meta walk and the run's CUDA walk agree by construction) -- and DeclaredWeightFill
+  (name, Covers::stage|part, Key::layout|tenant, resident): the declared layout by name, the slot at its bytes,
+  validate() after the load (a mismatch throws -- never a silent spill to the band). Each caller keeps its key (VAEs
+  and text the layout; the DiTs the tenant, so a LoRA'd variant never refills another's slot). The H3 DiT and the
+  LTX DiT are now VALIDATED as well (before: an undersized slot spilled silently). The LTX plan (dit_drafts) declares
+  "ltx-dit-base" from its Meta load before the LoRAs; LtxDiTImpl::load opens it (not when streamed) and validates.
+  Plan/run dtype agreement checked: the run loads from the host master (ltx_host_tensor_dtype keeps quantised
+  weights at their stored dtype, floats at the inference dtype), the plan from the file; put()'s device rule maps
+  both to the same dtype per tensor.
+  WRITTEN d879ab33. TO READ on glucose: every LTX DiT load with a [weight-fill] line, "N on a fill stream" = all
+  copies, its rate near the link's, no layout-mismatch throw on any H3 or LTX load.
+  NEXT (recorded, not folded in blind): two more resident loaders size their slot from other sources -- ltx_text.cpp
+  by the plan's measured resident_weights_bytes (its streamed alternatives keep the projections on the host), and
+  diffusion_text_model.cpp inline from the master's bytes; module_load.hpp's restore_slot_bytes sizes the restore
+  path from the host master. Each moves to a declared layout once E55 has proven the mechanism on the LTX DiT.
 **P3 READING 12-24 13:1x (glucose 071efcd5 = E48, 10 minutes since the 13:03 deploy, store cold):** GET /plan
 settle_checks 2,257, differences 0, refusals 0, errors 0; run_verify 1 answer, 0 misses. since.log: 0 template
 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0 plan-proof, 0 [error], 0 plan warnings, 0 slot

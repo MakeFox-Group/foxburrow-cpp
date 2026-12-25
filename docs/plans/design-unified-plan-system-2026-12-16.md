@@ -5659,6 +5659,18 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
   (borrowed_tail_peak_mib); LOW -- off_released_bytes is the span the release gave back (said); NIT -- the term
   read once. FIXED 65a66c08. DEPLOYED 12-24 22:39 (build 7bc26e85, full plan_rules_check PASSED, 0 [error] at
   start), with E57's Qwen3 diffusion text (2ac817c0) and the kept-class attribution; the defect watch re-armed.
+**P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
+/api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
+failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution
+overdrafts, 0 plan-proof, 0 [error], 0 slot commits refused. Answers: trace 656, template+verify 363, template+check
+45, template 36, template+run 6. Every op 0 discards. Template shares in the first half hour: moss_dit_sample 95%,
+ltx_connect 83%, moss_init_latent 80%, ltx_text_encode 71%; h3_vae_decode / vae_decode / vae_encode / text_encode /
+rrdb 0% (each run a full trace so far -- R3 fills over the hours). E59 READ: five h3_vae_decode runs, every kept
+term exact (3,270.7 = 3,270.7 three times, 1,662.5, 1,368.4), undeclared 0 -- but borrowed_tail_peak_mib 0.0 on
+each: no carve took the donor path in this window, so the fix's own case is still to be seen (E59 stays OPEN until
+a lent carve reads exact). E57's Qwen3 diffusion text: no Anima / Flux2 / Z-Image text load in the window yet (H3's
+Qwen3-VL text loads, its own path, fine). Items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN: half an hour on a cold store
+settles nothing; glucose left undisturbed from 22:39.
 **P3 READING 12-24 21:13 local (glucose on 4ba682d1, build d435c159, since 21:04 -- 9 minutes, store cold).** GET
 /api/v1/plan: settle_checks 56, differences 0, refusals 0, errors 0; offset_checks 59, offset_errors 0; failures 0;
 run_verify 0 answers / 0 misses. Log since 21:04: 0 discards, 0 undeclared, 0 overdrawn, 0 execution overdrafts, 0

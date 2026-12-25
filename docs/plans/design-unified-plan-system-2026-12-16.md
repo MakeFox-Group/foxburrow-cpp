@@ -5960,6 +5960,33 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     overdraft is read against this baseline (the same op's normal runs), not by whether a state appears. The
     states that carry a meaning on their own are uncached, pending-events, other-stream and quarantined, and the
     watch now alerts on those. 0 defects 07:28-08:12; the watch (GNU grep) re-armed.
+  - OCCURRENCE 12-25 09:04:18 (c771fe74; job 35831131's ltx_dit_sample, cuda1 lane 4): SOLO on its card (idle lanes
+    4/5, 0 ms co-resident), cold load 1,472 ms, plan by a fresh full trace (outcome=trace) for i2v 960x960x121.
+    Workspace plan 2,778,726,400 B, peak 2,827,843,072 B: 49,116,672 B over at ONE allocation (58,982,400 B, 4 s in).
+    The program matched exactly: [plan-offsets-run] matched 182,130, region 1,731.9 MiB, loops 393, passes 1,160,
+    0 skipped, 0 conflicts, 0 unplanned, 0 other-stream, 0 other-thread. Census: growths 99/2,696.8 MiB, no block that
+    size 6/826.7, too-large 77/424.4, live 88/1,869.6 MiB, and none of the states that mean something alone.
+    So E45 NEEDS NO CONCURRENCY: a solo run of a right plan, its program matched, grew past it.
+  - REPRODUCED ON A TRACED BOOT (09:14:02-, plan_trace_dir=/tmp/fb_trace_e45; the case e45_i2v_ltxv_960, three runs, the
+    store's variant 3 -- made from the prod run's own trace -- answering): every run matched the same program
+    (matched 182,130, region 1,731.9 MiB, loops 393, passes 1,160). On cuda1 both runs grew 97 / 2,584.3 MiB; on cuda0
+    97 / 2,648.3 (the cards' kernel workspaces differ). None overdrew. Prod's run, on cuda1: 99 / 2,696.8.
+  - TOOL (7cc8f151, 73611571, bf2eca39): tools/testset/plan_paths/pool_replay.py replays the reuse rule over a run trace
+    allocation by allocation, beside the real pool's choice. On the 12-24 E46 trace and on this repro the real pool
+    took the rule's block at EVERY allocation (182,132 of 182,132): the arena's pool IS the rule on the sequence it is
+    given. So prod's run gave its pool a different sequence: the same allocations (matched 182,130), with frees in a
+    different order. Same-card repeats reproduce the order exactly, so the order varies rarely and with something
+    the repro did not have.
+  - WHAT VARIES THE FREE ORDER is not yet known. The candidates, all host-side and timing-dependent: a tensor released
+    by a completion (an event or a copy's holder) rather than by the stage thread's scope; a data-dependent branch
+    that keeps a buffer alive longer (a cache, a skip); the first run of a shape in a process (prod's ran straight
+    after its trace; the repro's first run did not overdraw, which argues against this).
+  - DIAGNOSTIC (bf2eca39): an overdrawn stage now says `[pool-growths] dev= owner= allocations=N growths=M: ordinal:
+    bytes ...`, each growth's ordinal among the pool's allocations in the run trace's own numbering. Set beside a
+    traced twin's `pool_replay.py --growths`, the first differing growth is the allocation where the run's sequence
+    left its twin, and the twin's trace names that allocation's operator and callers. The run trace now marks a
+    growth with a `g` line (a granule-rounded growth's block is larger than its ask, so the bytes alone could not
+    tell it from a larger block reused: audit 2 of the tool).
   - WHAT THE NEXT OCCURRENCE WILL SAY: `live` means the run's live set outgrew the simulation's (a tensor freed
     later than the program says, or held by work on another lane); `uncached` means frees in transit
     (capture-deferred, or between free and index); `too-large` or `no block that size` means the pool's blocks

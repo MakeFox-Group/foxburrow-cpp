@@ -372,6 +372,12 @@ bool PinnedStagingRing::fill_streams(int device_index, std::vector<cudaStream_t>
     return true;
 }
 
+namespace {
+thread_local PinnedStagingRing::ThreadCopies t_copies;   // (E53: this thread's, for the loader's line)
+}
+
+PinnedStagingRing::ThreadCopies PinnedStagingRing::thread_copies() noexcept { return t_copies; }
+
 void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                                  cudaStream_t stream, int device_index) {
     if (bytes == 0) return;
@@ -400,6 +406,8 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
     const cudaStream_t fill = fb::Arena::fill_stream_holding(dst, bytes);
     const cudaStream_t copying = fill != nullptr ? fill : stream;
     if (fill != nullptr) dr.fill_transfers.fetch_add(1, std::memory_order_relaxed);
+    ++t_copies.transfers;
+    if (fill != nullptr) ++t_copies.fill_transfers;
 
     // cudaEventRecord requires the CURRENT device to match the event's device,
     // and callers (e.g. the SDXL load path) don't always have the right device
@@ -460,10 +468,11 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                 if (auto e = cudaEventSynchronize(b.ev); e != cudaSuccess)
                     throw_staging_cuda_error(device_index, "cudaEventSynchronize", e);
                 dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
-                dr.ev_block_ns.fetch_add(static_cast<std::uint64_t>(
+                const auto waited = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - t0).count()),
-                    std::memory_order_relaxed);
+                        std::chrono::steady_clock::now() - t0).count());
+                dr.ev_block_ns.fetch_add(waited, std::memory_order_relaxed);
+                t_copies.blocked_ns += waited;
                 b.ev_pending = false;
             }
             const auto n = std::min(copy_chunk_bytes_, bytes - off);

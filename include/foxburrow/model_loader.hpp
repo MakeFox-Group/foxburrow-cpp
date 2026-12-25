@@ -19,6 +19,7 @@
 #include "foxburrow/module_load.hpp"       // restore_module_into_slot: a load's one weight slot (E29)
 #include "foxburrow/module_bytes.hpp"
 #include "foxburrow/pcie_topology.hpp"
+#include "foxburrow/pinned_staging.hpp"    // the load's own copies (E53)
 #include "foxburrow/plan_offsets.hpp"     // StageAllocationScope: a load is off the program
 #include "foxburrow/residency.hpp"
 #include "foxburrow/shared_module_guard.hpp"
@@ -102,6 +103,7 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
     const plan::StageAllocationScope _off_program(plan::StageAllocation::OffProgram);
     const auto before = allocated_bytes_on(device);
     const auto t0 = clock::now();
+    const auto copies_before = PinnedStagingRing::thread_copies();   // (E53: this load's share, said below)
 
     // 4. A master built from the source file on first device use, exactly once across every card.
     if (recipe.host && !master()) {
@@ -254,6 +256,12 @@ DeviceCopy Model<Module>::materialise(Gpu& g) {
                            link > 0.0 ? fmt::format(" [{:.0f}% of {:.2f} link]", 100.0 * gbps / link, link)
                                       : std::string{});
     }
+    // (E53: this load's copies -- on a fill stream or the caller's -- and its staging buffers' wait for their DMA)
+    const auto copies_after = PinnedStagingRing::thread_copies();
+    if (const auto made = copies_after.transfers - copies_before.transfers; made != 0)
+        rate += fmt::format("; copies {} ({} on a fill stream), ring wait {:.0f} ms", made,
+                            copies_after.fill_transfers - copies_before.fill_transfers,
+                            static_cast<double>(copies_after.blocked_ns - copies_before.blocked_ns) / 1e6);
     spdlog::info("loader: {} '{}' on {} {} {:.1f} MiB in {:.0f} ms (build {:.0f} ms, alloc {:.0f} ms{}{}) payload={}",
                  row_subkind, spec_.label, device.str(), pours ? "restored" : "cold", measured / (1024.0 * 1024.0),
                  total_ms, build_ms, poured.alloc_ms, rate,

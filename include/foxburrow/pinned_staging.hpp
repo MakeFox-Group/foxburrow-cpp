@@ -60,6 +60,12 @@ public:
     // the device's highest priority -- never PyTorch's stream pool, whose round-robin can hand out a lane's own
     // stream), so a refill's wait on the card's readers delays only its own lane's fills. Throws if it cannot be made.
     cudaStream_t fill_stream(int device_index, cudaStream_t lane);
+    // (E53) THIS THREAD's copies so far (every device): the loader reads its load's own share -- how many took a
+    // fill stream, and how long its staging buffers waited for their DMA -- where the ring's counters are the card's.
+    struct ThreadCopies {
+        std::uint64_t transfers = 0, fill_transfers = 0, blocked_ns = 0;
+    };
+    static ThreadCopies thread_copies() noexcept;
     // (the vacate fence's lister) every fill stream made on the card; false: one could not be listed (host memory)
     bool fill_streams(int device_index, std::vector<cudaStream_t>& out) noexcept;
 

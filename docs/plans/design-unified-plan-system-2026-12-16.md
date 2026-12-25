@@ -5776,6 +5776,31 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 06:16 local (glucose on a09e2601 since 03:22:50, 2.9 h, undisturbed).**
+- GET /api/v1/plan: settle 3,781 checks, 0 differences, 0 refusals, 0 errors. Offsets 3,835, 0 errors. Failures 0.
+  run_verify 179 answers, 0 misses, 0 unsettled.
+- Log since 03:22:50: 0 discards, 0 [error], 0 undeclared, 0 overdrawn, 0 over plan.
+- Full traces per run in the hour to 06:16, against the hour before:
+  - SDXL ops have settled: vae_decode 0 traces in 415 runs, vae_encode 0 in 105, text_encode 2 in 12,
+    denoise_base 2 in 8, denoise_hires 0 in 4. Light traffic, so this is a weak proof for the denoisers.
+  - vae_decode and vae_encode: 0 traces this hour.
+  - LTX: ltx_connect, ltx_text_encode and ltx_image_encode 2 in 77 to 94 runs each. ltx_dit_sample 10 in 224
+    (4.5%), ltx_vae_decode 39 in 472 (8.3%, mostly R3: 21 of the 39).
+  - MOSS per-run rates are falling as traffic rises:
+    - moss_vae_decode 170 in 7,551 (2.3%; it was 3.5% the hour before);
+    - moss_hires_encode 69 in 1,728 (4.0%, from 9.3%);
+    - moss_init_latent 49 in 2,253 (2.2%);
+    - moss_text_encode 65 in 750 (8.7%, from 13.4%);
+    - moss_dit_sample 79 in 622 (12.7%, from 15.1%);
+    - moss_dit_sample_hires 35 in 181 (19%, 28 of them R3).
+  - rrdb 100 in 2,571 (3.9%, from 6.5%).
+  - h3_*: 2 to 13 traces an hour each, at 80 to 165 runs.
+- Template answer shares: moss_dit_sample 95%, ltx_connect 87%, ltx_text_encode 84%, ltx_image_encode 66%,
+  moss_text_encode 68%, gemma4_vision 61%, moss_init_latent 60%, h3_dit_sample 52%, moss_dit_sample_hires 48%,
+  moss_vae_decode 45%, rrdb 43%, vae_decode 42%, ltx_vae_decode 39%, h3_vae_decode 17% (was 0%), text_encode 6%.
+- Verdict: 0 discards and a clean settle on every op. The per-run trace rates fall each hour, which is R3
+  coverage filling on a store that restarted cold. They have not settled, so items 3, 4, 5, 8, 9, 11, 12 and P3
+  stay OPEN.
 **P3 READING 12-25 05:13 local (glucose on a09e2601 since 03:22:50, 1.8 h, undisturbed; store cold, as the
 build id changed).**
 - GET /api/v1/plan: settle 2,172 checks, 0 differences, 0 refusals, 0 errors. Offsets 2,217, 0 errors. Failures 0.

@@ -6274,6 +6274,13 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**READING 12-26 02:48 local (the held boot, 43 min, 184 stages -- night traffic).** 0 [error], 0 discards, 0
+overdrafts, 0 [plan-growths], 0 conflicts on any op; GET /plan settle_checks 170, differences 0, refusals 0, errors 0.
+E66: 27 loads past 500 MiB, 0 under 1 GB/s (12-25/26: 23 of 6,726). E45: cuda1's three text encodes grew 52, 42 and
+19 times (the plan's 45-49 band and under), no overdraft. E64: lent_carves 0 on both cards (no band crossing yet);
+the cards' workspace granule slack peaked 31.0 MiB. E65: no H3 job in the window. Nothing closes on a 43-minute night
+window; read again with the day's traffic.
+
 **HOLD 12-26 02:1x: glucose stays on its 02:05:29 boot (efdf68ab; pid 314890) -- no restart but for a defect.** Today's
 fixes (E45, E64, E65, stage_completed, E66) each restarted it and emptied the store, so P3's items 3, 4, 5, 8, 9, 11
 and 12 never accumulated their hours. What remains is readings: P3's rates on one warm store; E45 / E64 / E37 on

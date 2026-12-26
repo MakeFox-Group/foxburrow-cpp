@@ -788,6 +788,7 @@ void VmmSpace::return_lent_run_if_free_locked_(std::uintptr_t va) noexcept {
                           lo, run->second);
         } catch (...) {}
         lent_bytes_ = 0;
+        assert(false && "lent_bytes_ below a lent run it counts");   // (a debug build stops on it as well)
     } else {
         lent_bytes_ -= run->second;
     }

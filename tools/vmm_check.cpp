@@ -1507,7 +1507,10 @@ bool case22(int dev) {
         check(sp.release_span_fenced(*r.span, "lent-reader"), "a lent span retired behind a fence");
         check(sp.stats().lent_runs == 1, "a retiring span keeps its run lent");
         sp.lift_vacate_fence(r.span->base);   // (the lift settles the retirement: release_retired_va_locked_)
-        check(sp.stats().lent_runs == 0, "the run returns when the retirement gives its VA back");
+        const auto retired = sp.stats();
+        check(retired.lent_runs == 0 && retired.lent_bytes == 0,
+              "the run returns when the retirement gives its VA back");
+        check(retired.lent_returns == after.lent_returns + 2, "its return counted (after the quarantine leg's)");
     }
     sp.release_span(*workspace.span);
     sp.release_span(*pin.span);

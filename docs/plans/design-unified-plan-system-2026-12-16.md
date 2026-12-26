@@ -4397,6 +4397,20 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (5b73278d; e4d75a31 comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 19:25.
   The next SDXL LoRA job: `[train-pool] side=traced-armed` per segment, then a `[pool-growth] ... traced=1
   bytes=512` stack and its holder's free -- the six 512 B blocks named.
+- [ ] **E66** (FOUND 12-26 02:0x, E53's reading) **a load waits behind another lane's kernels for a staging
+  buffer.** E53 moved slot fills onto per-lane fill streams; its reading over 12-25/26 (6,726 loads past 500 MiB):
+  medians 7.6-13 GB/s, but 23 under 1 GB/s and 68 under 2 -- the worst gemma4-vision fills ON the fill stream
+  (127 of 127 fill-stream copies; 0.04 GB/s, 27,503 ms at 12-25 08:36:48, "ring wait 27282 ms event"). A fresh
+  slot carve (evicted '-'), so not E53's refill fence; cuda0's lanes 0 and 1 were each 50 s into a
+  moss_dit_sample_hires. READ (pinned_staging.cpp copy_h2d): the card's ONE staging ring lends buffers FIFO
+  (dr.free.front()), and a buffer returns to the list as soon as its DMA is ENQUEUED, its event recorded on the
+  copying stream -- a lane's stream, behind every kernel that lane queued -- so the next borrower, on any lane,
+  blocks in cudaEventSynchronize until another lane's kernels drain: cross-lane head-of-line blocking that E53's
+  fill stream frees the DMA from but not the buffer. FIX (6b6f7eb0): the borrower takes the first free buffer whose
+  event is complete (a non-blocking cudaEventQuery under the ring's lock; a not-ready result's last error cleared,
+  as c10's CUDAEvent::query does), the oldest only when none is. A buffer held by a stalled lane now costs only
+  copies that find every buffer held. Audit and build running. TO PROVE: loads past 500 MiB under 1 GB/s, and the
+  ring wait (event) of the slow ones, against the 12-25/26 baseline above.
 - [ ] **E65** (FOUND 12-26 01:3x, a sweep of every op's [plan-offsets-run] since 12-23 for E46's kind) **the second
   pass of a two-pass H3 video leaves its program at sampler step 0, every run.** Of 522 h3_dit_sample runs on 12-25/26,
   127 were a job's SECOND h3_dit_sample (the two-pass refine: H3 runs two-pass above [minimax_h3]

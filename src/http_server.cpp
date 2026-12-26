@@ -4066,10 +4066,11 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
         // Pinned staging ring utilisation. This is the ONLY page-locked host
         // memory in the process, and its depth had never been measured — read
         // these before touching [caches] staging_ring_count / staging_buffer_mib.
-        // Read blocked_ms, NOT ev_syncs: ev_syncs tracks chunks once every buffer
-        // has been used once (the sync then returns immediately). blocked_ms near
-        // zero across tens of GiB staged means the ring is deeper than needed and
-        // is locking host RAM the page cache / ZFS ARC could use.
+        // Read blocked_ms: ev_syncs counts borrows that synchronized a buffer whose DMA had not completed (a
+        // completed one is taken by query since E66, counted in ready_picks when it passed a not-ready buffer, and
+        // syncs nothing -- so ev_syncs fell at E66 and is not comparable across it). blocked_ms near zero across tens
+        // of GiB staged means the ring is deeper than needed and is locking host RAM the page cache / ZFS ARC
+        // could use.
         {
             nlohmann::json rings = nlohmann::json::array();
             for (const auto& r : foxburrow::PinnedStagingRing::instance().stats()) {

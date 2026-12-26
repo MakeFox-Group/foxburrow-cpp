@@ -108,9 +108,9 @@ std::size_t PinnedStagingRing::take_free_locked_(DeviceRing& dr, int device_inde
         if (candidate.ev_pending) {
             const auto ready = cudaEventQuery(candidate.ev);
             if (ready == cudaErrorNotReady) {
-                // (not an error: the runtime's last error cleared only when it is this query's, as c10's
-                //  CUDAEvent::query clears it -- never an earlier error of the thread's)
-                if (cudaPeekAtLastError() == cudaErrorNotReady) (void)cudaGetLastError();
+                // (not an error: cleared, as c10's CUDAEvent::query clears it -- the query has made NotReady the
+                //  thread's last error, so this clears only that; a sticky error would have been returned instead)
+                (void)cudaGetLastError();
                 continue;
             }
             if (ready != cudaSuccess) throw_staging_cuda_error(device_index, "cudaEventQuery", ready);

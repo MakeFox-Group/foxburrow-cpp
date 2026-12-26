@@ -4428,7 +4428,12 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
     computed where the allocation's formula answers (output_bytes); explain()'s R2 equality at the traced value
     is LibTorch's own construction -- a fresh output's storage is computeStorageNbytes of its sizes and strides,
     the span formula itself -- so it holds at every binding. NITs (comments) rewritten.
-  - NEXT: deploy and read the next ltx_vae_decode at an off-grid size (template+verify, 0 discards).
+  - AUDITED in four passes (9726bc1b: the MEDIUM above, LOWs, NIT; 11086aa3: the planned span unreachable, a
+    LOW on formula-without-span storages (kept strict: E63's rule), NITs; 8b0b643c: the untraced storages' list
+    (a LOW), a NIT on the design log; 3f135e55 comments) -- all fixed. BUILT (8b0b643c; 3f135e55 comment-only,
+    rebuilt): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 22:36:01 (pid 4054193, store
+    build 8b12bbe2; boot workspace 33,554,432 B).
+  - NEXT: read the next ltx_vae_decode at an off-grid size (template+verify, 0 discards) to close.
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
   (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6

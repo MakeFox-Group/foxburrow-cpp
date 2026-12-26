@@ -4479,7 +4479,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   carved from); every workspace free block inside the run re-given clean as durable; retirement leaves its table
   before its VA comes back; the territory figures clamp; case 22 releases the hole before the workspace span (slack),
   requires one chunk, reads coalescing from the durable band's largest free run, and tests the quarantine path.
-  Audit 3 and build running; then vmm_check (daemon stopped, owner-authorised) and deploy.
+  AUDIT 3 (d3d56833): HIGH -- the post-funding alloc rollback gave the VA back with the span still in live_spans_,
+  so the return never fired and an emptied run stayed lent (durable VA starved: E64's own subject); LOW -- the
+  clamp hid a lent_bytes_ defect in release builds; LOW -- no test of the retiring or rollback paths; NIT --
+  va_largest_durable's meaning (verified: the hole exactly in case 22's frame, so the coalescing check is real).
+  FIXED (1cb2270a): the rollback erases first (every span-release site now erases before its give); a lent_bytes_
+  below a run it counts is logged as an error and zeroed, never wrapped or hidden; case 22 retires a lent span
+  behind a fence (the run stays lent) and reads the return at the lift. The rollback path stays untested: it needs
+  the driver to refuse physical memory after the VA is taken, which vmm_check cannot provoke without fault
+  injection. Audit 4 and build running; then vmm_check (daemon stopped, owner-authorised) and deploy.
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

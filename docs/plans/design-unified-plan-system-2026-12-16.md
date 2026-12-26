@@ -5129,6 +5129,10 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   (af35308d): stage_completed= on the run line (the runner's success through close_stage_offsets: 1, 0 cut short,
   -1 the region ended before the stage's close), so a reading tells a cut run from a departure without the job's
   cancel lines. E46 stays OPEN on its next occurrence, read with stage_completed and the departure's first site.
+  AUDIT (af35308d): no finding above NIT (succeeded_ set before the runner's close on every path, in-place retries
+  included; the line made after the field on both region-end paths; 40 placeholders, 40 arguments); NIT -- the
+  header named neither 0's causes nor the -1 case: FIXED 117946f1. BUILT (ninja_exit=0, plan_rules_check PASSED 0
+  failures). DEPLOYED to glucose 12-26 01:4x with E45, E64, E65 and the fbcache owner (store cold).
 **P3 READING 12-24 03:1x (glucose ae22bd884b6a8744, 1.2 h since the 01:51:42 restart -- three restarts for E46's
 repro, the store kept on disk; p3c.py window from 07:51Z):** GET /plan settle_checks 2,462, differences 0,
 refusals 0, errors 0; run_verify 73 answers, 49 verified, 0 misses, 0 unsettled. since.log: 0 template discards, 0

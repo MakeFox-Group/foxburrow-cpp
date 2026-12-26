@@ -6269,6 +6269,15 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**HOLD 12-26 02:1x: glucose stays on its 02:05:29 boot (efdf68ab; pid 314890) -- no restart but for a defect.** Today's
+fixes (E45, E64, E65, stage_completed, E66) each restarted it and emptied the store, so P3's items 3, 4, 5, 8, 9, 11
+and 12 never accumulated their hours. What remains is readings: P3's rates on one warm store; E45 / E64 / E37 on
+cuda1 at its budget (growths at the plan's, lent runs returning, slack near 2 MiB); E65 on prod's two-pass second
+passes (conflicts 0); E66 on loads past 500 MiB (under 1 GB/s, against 23 of 6,726 on 12-25/26); and the triggers
+of E40 (an SDXL LoRA training job), E46 / E49 (a recurrence), E48 (a refused slot commit), E62 (a refused region).
+(c5i) needs a pre-Blackwell card routed VIDEO, which glucose is not. The hourly P3 check and the prod monitor read
+them; a defect found ends the hold.
+
 **P3 READING 12-26 01:17 local (glucose on e6546353 -- E45's and E64's fixes -- since 01:10:09, 7 min; store COLD
 from the restart; the snapshot logger was stopped by the session's memory reaper at 00:30, so this reading is the log
 and GET /plan alone; the e64_donor testset (8 MOSS jobs) was running).** GET /api/v1/plan: settle_checks 281,

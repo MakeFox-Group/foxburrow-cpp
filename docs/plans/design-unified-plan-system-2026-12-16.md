@@ -4591,7 +4591,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   counted it twice (the report's column reads lower; the verdict is disturbed either way). Not unit-tested: it needs
   a card refusal; the next served region the card refuses proves it in prod (region_refused=0, retries=1, no
   [plan-proof] revocation).
-- [ ] **E61** (FOUND 12-25 17:3x, the E40 re-audit; PRE-EXISTING) **a training graph plan still counts the operators'
+- [x] **E61** (CLOSED 12-26 01:2x: the Anima output_bytes check settled in the code, below) (FOUND 12-25 17:3x, the E40 re-audit; PRE-EXISTING) **a training graph plan still counts the operators'
   library workspace beside its pool in admission.** StageResourcePlan::workspace_bytes() adds
   library_workspace_bytes (the largest operator workspace, MetaOperatorPlanningScope's running max) to every plan
   without workspace_reuse_bytes -- the SDXL and Anima graph plans among them -- though those workspaces are Meta
@@ -4630,6 +4630,12 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   resident, so nothing loaded and the peak read 0. That term is right (a cold run needs it), not a double count.
   THE DOUBLE COUNT IS FIXED AND PROVEN (the 35.6 MiB operators' term gone, no overdraft from it). E61 stays open
   only for the Anima output_bytes check above, read at the next Anima training job.
+  SETTLED IN THE CODE 12-26 01:2x (no job needed): StageResourcePlan::output_bytes has three writers only -- the H3
+  plan (h3_resource_plan.cpp 150), the stage decomposers (stage_decomposers.cpp 156, 190, 1551) and the job's
+  merge of its stages' plans (job.cpp 663); the trace finish (finish_trace / finish_body, ResourceLiveness) never
+  writes it. AnimaPipeline::component_plans builds its plans through finish_body, so the training graph branch's
+  output_bytes is 0 by construction: workspace_bytes()'s sum branch adds no output term beside the pool. No double
+  count; nothing to drop. CLOSED.
   AUDITED in four passes (LOW: the proxy -> the marker; NITs: the marker read in both branches, the store's
   refusal, its message and comment): 0824c9d3, 970ae1aa, 000a3548, 00dd2dce, 1878a0b9. BUILT (00dd2dce; 1878a0b9 a
   comment and an include): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 17:54. To prove:

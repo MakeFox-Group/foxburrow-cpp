@@ -4401,7 +4401,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   expandable segments, CUDA's cuMemCreate granularity guidance). Read first: how often the donor path runs on each
   card (no counter today: one is the first step) and the three constraints the comment at 576 names (execution-kind
   funding kept unambiguous per granule).
-  RESEARCH 1 (12-26 02:4x, web). The 2 MiB is the driver's: cuMemGetAllocationGranularity reports 2 MB on
+  RESEARCH 1 (12-26 00:3x, web). The 2 MiB is the driver's: cuMemGetAllocationGranularity reports 2 MB on
   consumer cards under CUDA 12 (NVIDIA forum, "Virtual memory management minimum granularity",
   forums.developer.nvidia.com/t/268699). Finer physical granules exist only with a MODIFIED driver: vAttention
   (arXiv 2405.04437) patches the open UVM driver for 64 KB allocations, which this fleet cannot take (no
@@ -4419,7 +4419,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   segment answer inside the existing bands. (b) is a sibling allocator inside the pool (rule #2 against it). (a)
   is the candidate; next: read extend_band_locked_ and the band free lists for how lent territory would be held and
   returned, and count donor carves per card (the counter) to size the problem before writing.
-  DESIGN (12-26 03:xx, read in vmm_space.cpp). WHAT HOLDS TODAY: a band's territory is a frontier pair a chunk
+  DESIGN (12-26 00:4x, read in vmm_space.cpp). WHAT HOLDS TODAY: a band's territory is a frontier pair a chunk
   (band_of_locked_: va < dur_hw durable, va >= ws_lw workspace, between them the gap); va_give_locked_ files a
   freed span by band_of and coalesces only inside one band; contraction retreats a frontier only over granules that
   lie wholly in that band's free list; harvest and the census classify granules by the same compares (1185, 3310);
@@ -6628,7 +6628,10 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
       note_run_allocation_locked_ takes the base and the carved bytes; docs say carved). RE-AUDIT (54f44767): no
       correctness bug; LOWs -- pool_replay.py's no-`g` text and one comment still named a granule-rounded growth (now
       they name the two trace generations: span before 006d1246, carved since); NITs -- the growth's local `carved`
-      hid Arena::carved() (renamed block_carved), "block bytes" wording. ALL FIXED (b1cf6347, 31ca9e7a). Building.
+      hid Arena::carved() (renamed block_carved), "block bytes" wording. ALL FIXED (b1cf6347, 31ca9e7a). BUILT (31ca9e7a): ninja_exit=0, plan_rules_check PASSED 0 failures.
+      DEPLOYED to glucose 12-26 00:41:29 (pid 120954, binary 00:40:42; store cold). TO PROVE: moss_text_encode on
+      cuda1 at its budget with growths at the plan's count (47) and no overdraft; the next [plan-growths], if any,
+      read against this mechanism.
     - NOT FIXED BY IT (E64, opened below): the donor path's physical cost. Each donor block still holds whole
       granules past its ask (granule slack, counted in `held` against the budget): with the fix a stage's ~47 blocks
       cost at most ~94 MiB of slack where the cascade cost 492.

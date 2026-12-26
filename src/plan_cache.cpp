@@ -1410,8 +1410,8 @@ void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexc
                          result.reason);
             return;
         }
-        // (a cursor's simulation is its draft's capturing one -- offsets_for refuses any other -- so a pool that
-        //  never grows is a defect said, not a line of growths a pool without capture does not make)
+        // (a cursor's simulation is its draft's capturing one -- offsets_for refuses any other -- so a simulation
+        //  without capture keeps no pool to replay: a defect said, never a line of growths it cannot make)
         const auto& sims = variant->program().sims;
         if (replay.sim >= sims.size() || !sims[replay.sim].capture) {
             spdlog::warn("[plan-growths] owner={}: simulation {} keeps no pool (a cursor defect)", owner, replay.sim);

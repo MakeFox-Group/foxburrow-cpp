@@ -212,9 +212,10 @@ struct ReplayAllocation {
     std::size_t pool_after = 0;
     std::uint32_t sim = 0;
     // (where it was freed: the record's length at its free, so the free fell before that record's allocation;
-    //  kNotFreed: alive at the replay's end -- and `free_order`, its place among the replay's frees, which orders
-    //  the frees that fall between the same two allocations as the program made them)
-    std::size_t freed = kNotFreed, free_order = 0;
+    //  kNotFreed: alive at the replay's end)
+    std::size_t freed = kNotFreed;
+    // (its place among the replay's frees: orders the frees between the same two allocations as the program did)
+    std::size_t free_order = 0;
 };
 // A record's pool `sim` replayed block by block (E45): the reuse rule PoolSimulation charges by, with each block's
 // taker kept, so each growth names its holder as the run's census does ([pool-growths]) -- the plan's growths set

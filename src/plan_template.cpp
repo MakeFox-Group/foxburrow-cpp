@@ -1572,6 +1572,7 @@ private:
     const std::vector<std::int64_t>& values_;
     const std::vector<std::vector<std::size_t>>& workspaces_;
     std::vector<ReplayAllocation>* record_;   // (diagnostics: every allocation, when given)
+    std::size_t frees_recorded_ = 0;          // (the record's frees counted: ReplayAllocation::free_order)
     bool settle_;                             // false: no pass skipped by the settle extrapolation (skip)
     // Per simulation: its offset plan's checker (E23 ALGORITHM 8 step 5), or null. Any: every pass's every
     // allocation runs (no skip, no transition reused), as with the record.
@@ -1591,7 +1592,6 @@ private:
     LevelPasses cur_;   // the open frames' passes (an allocation's key)
     boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
     std::uint64_t born_ = 0;
-    std::size_t frees_recorded_ = 0;   // (the record's frees counted: ReplayAllocation::free_order)
     // the open passes being recorded, outermost first: the first open_recs_ (the rest kept for their storage,
     // as each (node, body)'s transition is overwritten in place: a pass's recording allocates nothing new once
     // the replay has warmed)

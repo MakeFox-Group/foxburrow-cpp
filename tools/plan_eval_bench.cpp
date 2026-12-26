@@ -462,6 +462,19 @@ int main(int argc, char** argv) {
                                         static_cast<double>(o.peak) / 1048576.0,
                                         static_cast<double>(o.pool) / 1048576.0,
                                         static_cast<unsigned long long>(o.checked), o.layout.c_str());
+                        // (E45: the diagnostics' record -- the every-pass replay [plan-growths] reads -- made once a
+                        //  binding, for each draft's walk to check: a replay that refuses or throws is said there)
+                        std::vector<foxburrow::plan::ReplayAllocation> record;
+                        std::string record_failed;
+                        if (r == 0) {
+                            try {
+                                const auto replayed = sv.variant->evaluate(bindings, cuda, &record, nullptr,
+                                                                           /*settle=*/false);
+                                if (!replayed.applies) record_failed = "it does not apply: " + replayed.reason;
+                            } catch (const std::exception& e) {
+                                record_failed = std::string("it threw: ") + e.what();
+                            }
+                        }
                         // (E23 step 9: each draft's simulation, and its stage offsets made as a run makes them: the
                         //  region must be the checked plan's for that simulation)
                         for (std::size_t d = 0; d < sv.variant->drafts().size(); ++d) {
@@ -505,20 +518,20 @@ int main(int argc, char** argv) {
                             const auto w = perfect_walk(sv.variant, made.stage_offsets);
                             ++walk_totals.walks;
                             walk_totals.asked += w.asked;
-                            if (w.defect()) ++walk_totals.defects;
-                            // (E45: the diagnostics' record -- the every-pass replay [plan-growths] reads -- holds
-                            //  exactly the allocations a perfect run walks, or its ordinals are not the run's)
-                            std::vector<foxburrow::plan::ReplayAllocation> record;
-                            (void)sv.variant->evaluate(bindings, cuda, &record, nullptr, /*settle=*/false);
+                            // (the record holds exactly the allocations a perfect run walks, or [plan-growths]'
+                            //  ordinals are not the run's; one defect a walk, whichever side found it)
                             const auto recorded = static_cast<std::uint64_t>(
                                 std::count_if(record.begin(), record.end(),
                                               [&](const auto& a) { return a.sim == *sim && a.bytes != 0; }));
-                            if (recorded != w.asked) {
-                                ++walk_totals.defects;
+                            const bool record_defect = !record_failed.empty() || recorded != w.asked;
+                            if (w.defect() || record_defect) ++walk_totals.defects;
+                            if (!record_failed.empty())
+                                std::printf("    draft %zu sim %u: the record could not be made (%s)  RECORD DEFECT\n",
+                                            d, *sim, record_failed.c_str());
+                            else if (recorded != w.asked)
                                 std::printf("    draft %zu sim %u: the record holds %llu allocations, the walk %llu  "
                                             "RECORD DEFECT\n", d, *sim, static_cast<unsigned long long>(recorded),
                                             static_cast<unsigned long long>(w.asked));
-                            }
                             if (!w.asked) ++walk_totals.empty;
                             std::printf("    draft %zu sim %u: a perfect run walked %llu allocations: matched %llu, to "
                                         "the end %llu, missed %llu, skipped %llu, loops unreached %llu%s%s\n", d, *sim,

@@ -4446,6 +4446,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   outside the scope while the run transfers ctx: ANSWERED by the sweep -- of 757 ltx_dit_sample runs since 12-23
   only E46's one shows unplanned allocations, so no upload goes unplanned there. The fbcache commit verified
   correct (the owner on the sampling thread, the formats, the include).
+  SIZE CHECK 01:31-01:33 (e65_sizes.ini, six two-pass jobs): 6/6 ok; 14 h3_dit_sample runs, every one skipped 0,
+  conflicts 0, unplanned 0; the second pass answered by template+verify at geometries it was not traced at
+  (1152x896 variant 2/2, 960x1088 variant 2/2) and the first pass likewise (448x576, 576x448, 480x544) -- 0
+  discards, 0 [error]; GET /plan settle_checks 115, differences 0, refusals 0, errors 0. The two MEDIUMs are
+  REFUTED: a template evaluated at a new geometry agrees with its verifying trace, slot 1 included. The LOW
+  comment reworded (the request's trace records the latents, their layouts symbolic; the audio is also the
+  stage's output) -- comment only, in the next build. TO CLOSE: prod's two-pass second passes at conflicts 0.
 - [ ] **E64** (FOUND 12-26 00:3x, E45's cause reading) **a workspace carve the durable band lends holds whole granules
   per block.** VmmSpace::va_take_locked_'s donor path (vmm_space.cpp 573-607) gives each workspace span that the
   workspace band cannot place a run of whole 2 MiB granules, align_up(bytes, gran_), so a pool of small blocks

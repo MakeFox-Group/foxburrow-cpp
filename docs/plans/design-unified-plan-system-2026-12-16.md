@@ -4510,6 +4510,12 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   leg). DEPLOYED to glucose 01:10 (pid 185743; carries E45's fix too; store cold). TO PROVE IN PROD: [alloc-outcomes]
   lent= / lent_carves= / lent_returns= on cuda1 at its budget, lent runs returning to 0 between stages, workspace
   granule slack (the [execution-fit] second figure) near 2 MiB where the cascade read 235-492, lent_unrecorded 0.
+  TESTSET 12-26 01:16 (tools/testset/e64_donor.ini, fb_e64_donor.jsonl: 8 MOSS jobs, kromoss8step and mossImage_sft
+  alternating, 3 workers): 8/8 ok, tripwires 0; 0 overdrafts, 0 [error]; growths 45-49 on every text encode; the
+  card's workspace granule slack peaked 18.4 MiB. But lent_carves 0 on both cards: the scheduler put 9 of the 11
+  MOSS jobs (the prod ones in the window included) on cuda0 (32 GB), so no card reached the band-crossing state
+  -- a testset cannot pin a card. The mechanism is proven by vmm_check case 22; its prod proof waits for cuda1 at
+  its budget (the 00:25 state: a cold load beside two DiTs).
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

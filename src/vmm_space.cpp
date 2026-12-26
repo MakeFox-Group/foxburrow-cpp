@@ -765,48 +765,35 @@ void VmmSpace::va_give_locked_(Span s) noexcept {
     }
     bs.free_by_addr[s.base] = {s.bytes};
     bs.buckets[static_cast<std::size_t>(bucket_for_(s.bytes))][s.base] = s.bytes;
-    // (E64) THE RETURN: the free that leaves nothing of a lent run held gives the run back. No sweep, no timer.
-    if (*b == Band::workspace && !lent_runs_.empty()) return_lent_run_if_free_locked_(s.base);
 }
 
 void VmmSpace::return_lent_run_if_free_locked_(std::uintptr_t va) noexcept {
     const auto* run = lent_run_locked_(va);
     if (!run) return;
     const std::uintptr_t lo = run->first, hi = run->first + run->second;
-    auto& ws = band_(Band::workspace);
-    // The workspace free block holding `at`, or the end (blocks never cross a run's edge: va_give's same_run).
-    const auto block_at = [&](std::uintptr_t at) {
-        auto it = ws.free_by_addr.upper_bound(at);
-        if (it == ws.free_by_addr.begin()) return ws.free_by_addr.end();
-        --it;
-        return at < it->first + it->second.bytes ? it : ws.free_by_addr.end();
+    // HELD: any live span (vacant ones are live too) or retiring one with its base in the run -- every span in a run
+    // was carved inside it (the donor's own at its base, the rest from its free blocks, which never cross its edge),
+    // so a base test finds them all. A quarantined granule holds nothing by itself: what it cost is leaked VA, as
+    // va_give_clean_locked_ keeps it, never a reason to keep the run's clean rest workspace.
+    const auto held_in = [&](const std::map<std::uintptr_t, std::size_t>& spans) {
+        const auto it = spans.lower_bound(lo);
+        return it != spans.end() && it->first < hi;
     };
-    const auto quarantined = [&](std::uintptr_t at) {
-        const long gi = gindex_(at & ~(gran_ - 1));
-        return gi >= 0 && granules_[static_cast<std::size_t>(gi)].quarantined;
-    };
-    // Covered end to end by free blocks and quarantined granules, or something of it is still held.
-    for (std::uintptr_t at = lo; at < hi;) {
-        if (const auto it = block_at(at); it != ws.free_by_addr.end()) at = it->first + it->second.bytes;
-        else if (quarantined(at)) at = (at & ~(gran_ - 1)) + gran_;
-        else return;
-    }
+    if (held_in(live_spans_) || held_in(retiring_spans_)) return;
+    // (`run` points into lent_runs_: read before the erase, never after)
     assert(lent_bytes_ >= run->second && "lent_bytes_ below a lent run it counts");
-    lent_bytes_ -= run->second;
+    lent_bytes_ -= std::min(lent_bytes_, run->second);
     lent_runs_.erase(lo);
     lent_returns_.fetch_add(1, std::memory_order_relaxed);
-    // Out of the workspace lists, and given again -- durable territory now, by band_of; a quarantined granule's VA
-    // stays out of every list, as va_give_clean_locked_ keeps it.
-    for (std::uintptr_t at = lo; at < hi;) {
-        if (const auto it = block_at(at); it != ws.free_by_addr.end()) {
-            const Span piece{it->first, it->second.bytes};
-            ws.buckets[static_cast<std::size_t>(bucket_for_(piece.bytes))].erase(piece.base);
-            ws.free_by_addr.erase(it);
-            va_give_clean_locked_(piece.base, piece.bytes);
-            at = piece.end();
-        } else {
-            at = (at & ~(gran_ - 1)) + gran_;
-        }
+    // Every workspace free block inside the run (none starts before it and reaches in): out of the workspace lists
+    // and given again -- durable territory now, by band_of -- clean runs only, a quarantined granule's VA leaked and
+    // counted there. The re-give touches only the durable lists, so the workspace iterator stays valid.
+    auto& ws = band_(Band::workspace);
+    for (auto it = ws.free_by_addr.lower_bound(lo); it != ws.free_by_addr.end() && it->first < hi;) {
+        const Span piece{it->first, it->second.bytes};
+        ws.buckets[static_cast<std::size_t>(bucket_for_(piece.bytes))].erase(piece.base);
+        it = ws.free_by_addr.erase(it);
+        va_give_clean_locked_(piece.base, piece.bytes);
     }
 }
 
@@ -1630,6 +1617,11 @@ void VmmSpace::va_give_clean_locked_(std::uintptr_t base,
         if (!in_run) { run_lo = g; in_run = true; }
     }
     if (in_run) give_run(run_lo, hi);
+    // (E64) THE RETURN, at the release that leaves nothing of a lent run held -- here, where every span's VA comes
+    // back (a release, a retirement, an unwound alloc), never in va_give_locked_: va_take gives a carve's remainders
+    // before its span is live, and a return then would hand back the run being carved from. Here even a span wholly
+    // over quarantined granules, which gives nothing back, still asks. No sweep, no timer.
+    if (!lent_runs_.empty()) return_lent_run_if_free_locked_(base);
 }
 
 bool VmmSpace::unmap_or_restore_(std::uintptr_t va,
@@ -2076,10 +2068,11 @@ void VmmSpace::release_retired_va_locked_() noexcept {
     for (auto it = retiring_spans_.begin(); it != retiring_spans_.end();) {
         const Span span{it->first, it->second};
         if (span_fenced_locked_(span)) { ++it; continue; }
+        // (out of the table before its VA comes back: E64's return asks whether anything still holds a lent run)
+        it = retiring_spans_.erase(it);
         va_live_bytes_ -= span.bytes;
         va_give_clean_locked_(span.base, span.bytes);
         refund_settled_span_locked_(span);
-        it = retiring_spans_.erase(it);
     }
 }
 
@@ -3502,8 +3495,10 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.pinned         = pinned;
     // (E64: a lent run lies inside the durable frontier and is the workspace band's, as the census rows count it;
     //  the two figures still sum with the gap to the reservation)
-    st.va_territory_durable   = territory_bytes_locked_(Band::durable) - lent_bytes_;
-    st.va_territory_workspace = territory_bytes_locked_(Band::workspace) + lent_bytes_;
+    const auto durable_territory = territory_bytes_locked_(Band::durable);
+    const auto lent_territory = std::min(lent_bytes_, durable_territory);
+    st.va_territory_durable   = durable_territory - lent_territory;
+    st.va_territory_workspace = territory_bytes_locked_(Band::workspace) + lent_territory;
     st.va_unassigned          = unassigned_bytes_locked_();
     st.va_largest_durable     = band_largest_va_locked_(Band::durable);
     st.va_largest_workspace   = band_largest_va_locked_(Band::workspace);

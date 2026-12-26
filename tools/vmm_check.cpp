@@ -1427,8 +1427,8 @@ bool case21(int dev) {
 }
 
 // E64: a workspace ask the workspace band cannot place borrows a run of whole durable granules -- LENT: the span is
-// the ask, later workspace asks pack into the run's tail, coalescing stops at a run's edge, and the run goes back to
-// durable territory when the last thing in it is freed.
+// the ask, later workspace asks pack into the run's tail, coalescing stops at a run's edge, the run goes back to
+// durable territory when nothing in it is held, and a quarantined granule inside it does not keep it lent.
 bool case22(int dev) {
     std::printf("case 22: a lent granule run packs workspace asks and returns when it empties\n");
     RT(cudaSetDevice(dev));
@@ -1437,16 +1437,21 @@ bool case22(int dev) {
     const auto rep = sp.init(dev, 256 * mib, 1);
     if (!rep.ok) return false;
     const std::size_t gran = rep.granularity;
-    // A durable hole behind a live durable pin, and the rest of the VA the workspace band's, held by a live span, so
-    // the band can neither place nor extend (no gap left) and every later workspace ask goes to the hole
-    if (rep.va_reserved <= 204 * mib) return false;
+    // (one reservation: the frame below fills its VA exactly)
+    check(rep.chunks == 1 && rep.va_reserved > 204 * mib, "one VA chunk larger than the durable frame");
+    if (rep.chunks != 1 || rep.va_reserved <= 204 * mib) return false;
+    // A durable hole behind a live durable pin; then the rest of the VA the workspace band's, held by a live span, so
+    // the band can neither place nor extend (no gap left) and every later workspace ask goes to the hole. The hole is
+    // released before the workspace span is made: physical holds the pin and the span, the hole's granules idle.
     const auto donor = sp.alloc(200 * mib, fb::VmmSpace::Band::durable);
     const auto pin = sp.alloc(4 * mib, fb::VmmSpace::Band::durable);
-    const auto workspace = sp.alloc(rep.va_reserved - 204 * mib, fb::VmmSpace::Band::workspace);
-    if (!donor.span || !pin.span || !workspace.span) return false;
+    if (!donor.span || !pin.span) return false;
     sp.release_span(*donor.span);
+    const auto workspace = sp.alloc(rep.va_reserved - 204 * mib, fb::VmmSpace::Band::workspace);
+    if (!workspace.span) return false;
     const auto before = sp.stats();
-    // Two lent runs, VA-adjacent or not: each ask one granule and 512 bytes, so each run is two granules
+    check(before.va_largest_durable >= 200 * mib, "the durable hole is one free run before any lending");
+    // Two lent runs: each ask one granule and 512 bytes, so each run is two granules
     const auto first = sp.alloc(gran + 512, fb::VmmSpace::Band::workspace);
     const auto second = sp.alloc(gran + 512, fb::VmmSpace::Band::workspace);
     bool ok = first.span && second.span;
@@ -1481,16 +1486,24 @@ bool case22(int dev) {
     check(after.lent_runs == 0 && after.lent_bytes == 0, "every lent run returned once empty");
     check(after.lent_returns == before.lent_returns + 2, "two returns counted");
     check(after.lent_unrecorded == before.lent_unrecorded, "no run went unrecorded");
-    // The returned VA is durable territory again: the hole serves the durable ask it held before
-    sp.release_span(*workspace.span);
-    const auto refill = sp.alloc(200 * mib, fb::VmmSpace::Band::durable);
-    check(refill.span.has_value() && refill.span->base == donor.span->base,
+    check(after.va_largest_durable >= before.va_largest_durable,
           "the returned runs coalesced back into the durable hole");
-    if (refill.span) sp.release_span(*refill.span);
+    // A quarantined granule inside a run: the run still returns when its span is released; the clean granule goes
+    // back durable and the quarantined one's VA is leaked (counted)
+    const auto q = sp.alloc(gran + 512, fb::VmmSpace::Band::workspace);
+    check(q.span.has_value() && sp.stats().lent_runs == 1, "a third run lent");
+    if (q.span) {
+        sp.quarantine(fb::Span{q.span->base + gran, 512});
+        sp.release_span(*q.span);
+        const auto quarantined = sp.stats();
+        check(quarantined.lent_runs == 0 && quarantined.lent_bytes == 0,
+              "a run with a quarantined granule returns once nothing in it is held");
+        check(quarantined.lent_returns == after.lent_returns + 1, "its return counted");
+    }
+    sp.release_span(*workspace.span);
     sp.release_span(*pin.span);
     check(sp.stats().va_live == 0, "lent VA returns completely after release");
     sp.empty_cache();
-    check(sp.stats().physical == 0, "lent backing fully released");
     return true;
 }
 

@@ -6274,6 +6274,18 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-26 03:13 local (the held boot on efdf68ab since 02:05:29, 1.1 h, store cold at its start; the snapshot
+logger still stopped, so log and GET /plan alone).** GET /api/v1/plan: settle_checks 500, differences 0, refusals 0,
+errors 0; offset_checks 515, offset_errors 0; failures 0; run_verify 10 answers, 9 verified, 0 misses. Log: 0
+discards, 0 `[plan]` warning / error lines. Full traces by hour (02h = 02:05-03:00, 03h = 03:00-03:13; plain template
+answers in brackets): vae_decode 165 of 197 -> 26 of 154 (10, 10); rrdb 60 of 60 -> 0 of 52; vae_encode 42 of 42 ->
+19 of 76; moss_dit_sample 32 of 119 -> 3 of 22 (4, 1); moss_vae_decode 47 of 100 -> 6 of 22 (12, 0); moss_text_encode
+9 of 26 -> 4 of 8; denoise_base 10 of 16 -> 2 of 6; moss_ref_encode0 30 of 65; ltx_vae_decode 16 of 16; text_encode,
+denoise_hires, moss_init_latent single digits. The traces fall as the cold store fills (vae_decode's per-run trace
+share 84% -> 17%, rrdb 100% -> 0%); the rest of each op's runs are template+verify / template+check (R3's
+verification and the periodic check), not traces. Items 3, 4, 5, 8, 9, 11, 12 stay OPEN: one hour of a night's cold
+fill settles nothing; the hold continues.
+
 **READING 12-26 02:48 local (the held boot, 43 min, 184 stages -- night traffic).** 0 [error], 0 discards, 0
 overdrafts, 0 [plan-growths], 0 conflicts on any op; GET /plan settle_checks 170, differences 0, refusals 0, errors 0.
 E66: 27 loads past 500 MiB, 0 under 1 GB/s (12-25/26: 23 of 6,726). E45: cuda1's three text encodes grew 52, 42 and

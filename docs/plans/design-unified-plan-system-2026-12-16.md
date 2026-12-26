@@ -4487,7 +4487,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   below a run it counts is logged as an error and zeroed, never wrapped or hidden; case 22 retires a lent span
   behind a fence (the run stays lent) and reads the return at the lift. The rollback path stays untested: it needs
   the driver to refuse physical memory after the VA is taken, which vmm_check cannot provoke without fault
-  injection. Audit 4 and build running; then vmm_check (daemon stopped, owner-authorised) and deploy.
+  injection.
+  AUDIT 4 (1cb2270a): no CRITICAL/HIGH/MEDIUM; the whole-file sweep finds every span-release site erasing before
+  its give. LOWs -- the debug assert gone with the clamp (restored beside the error); the retiring leg did not check
+  the return count and bytes (added). NIT -- a skipped leg: moot, the suite fails on any failed check
+  (g_failures). FIXED (e6546353). Building; then vmm_check (daemon stopped, owner-authorised) and deploy.
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

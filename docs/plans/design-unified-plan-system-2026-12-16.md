@@ -4380,7 +4380,12 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   armed size whose growth past the plan never came is `traced-not-reached` (was traced-not-grown, and "only sizes
   the simulation never grew are traced" no longer holds). AUDITED twice (HIGH: the count started after the state
   and prewarm grew -- fixed by subtracting the held blocks; MEDIUM: the previous segment's plan -- fixed, this
-  segment's; LOWs: no arming record, a refused growth drifting the count -- fixed).
+  segment's; LOWs: no arming record, a refused growth drifting the count -- fixed). Then four more audit passes on the
+  give-back (keyed on no growth counted, not on failure; a failed final attempt re-arms; a region whose first
+  sub-span fails gives back; the guard cannot throw; comments): 2fd2aa83, a3f36d99, 5b73278d, e4d75a31. BUILT
+  (5b73278d; e4d75a31 comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 19:25.
+  The next SDXL LoRA job: `[train-pool] side=traced-armed` per segment, then a `[pool-growth] ... traced=1
+  bytes=512` stack and its holder's free -- the six 512 B blocks named.
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
   (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6

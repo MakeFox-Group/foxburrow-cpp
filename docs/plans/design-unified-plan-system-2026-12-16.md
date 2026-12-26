@@ -4414,6 +4414,24 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the run trace names. REPRO RUNNING 01:4x: one boot with plan_trace_dir=/dev/shm/fb_trace_e65 and one pinned
   two-pass job (tools/testset/e65_h3_two_pass.ini: 1024x1024x25, minimax_h3_fl2va_pruned_w4a8_mixed), the config
   restored after it.
+  REPRODUCED 01:23 (stage #6, the second pass: skipped=3, conflicts 0 at this layout; the first pass 0/0; config
+  restored, glucose back on its normal boot). THE TRACES (/dev/shm/fb_trace_e65; a direct alignment of the plan
+  trace's `a` lines, by size with each site's operator, against the run trace's): past the head the two
+  programs are allocation-for-allocation equal (37,490 in the run). The head: the plan's T 2 (its program) opens
+  with the maps (mod_tag, t_class: [12525] each, arriving, matched) and then the first pass's latents --
+  aten::empty [1,24,12,32,32] (1,179,648 B) and [1,32,2,65] (16,896 B) -- which the run never allocates: on the
+  second pass they are the first pass's outputs, stage inputs already on the card (minimax_h3_pipeline.cpp: x_v =
+  refining ? base_video : arriving_input(...)). The plan (h3_resource_plan.cpp) made them as meta_input sites
+  INSIDE the trace, after the maps, as the first pass's uploaded noise is made; the cursor passed them as skipped,
+  and every later lifetime moved (the 13 conflicts where the layout puts a later tensor on them). The first
+  pass's head differs only in T 1 (the pack and states made before the trace: no program sites), so it never
+  departs. The bus inputs of the other H3 ops (h3_vae_decode's latent) sit first in their programs and read
+  skipped 0.
+  FIX (df2bdec6): the second pass's latents are made BEFORE the trace (as the text states and the condition rows
+  are: stage inputs, no program site); the first pass's CPU noise stays inside, after the maps, in the run's
+  order. The run's refine noise (CPU-prepared, h3_randn on kCPU) now uploads through fb::arriving_input (the Input
+  scope: the run side of the plan's meta_input), as the first pass's does. Audit and build running; then the same
+  repro on the new binary: the second pass at skipped 0, conflicts 0.
 - [ ] **E64** (FOUND 12-26 00:3x, E45's cause reading) **a workspace carve the durable band lends holds whole granules
   per block.** VmmSpace::va_take_locked_'s donor path (vmm_space.cpp 573-607) gives each workspace span that the
   workspace band cannot place a run of whole 2 MiB granules, align_up(bytes, gran_), so a pool of small blocks

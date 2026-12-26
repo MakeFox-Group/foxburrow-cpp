@@ -4419,6 +4419,36 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   segment answer inside the existing bands. (b) is a sibling allocator inside the pool (rule #2 against it). (a)
   is the candidate; next: read extend_band_locked_ and the band free lists for how lent territory would be held and
   returned, and count donor carves per card (the counter) to size the problem before writing.
+  DESIGN (12-26 03:xx, read in vmm_space.cpp). WHAT HOLDS TODAY: a band's territory is a frontier pair a chunk
+  (band_of_locked_: va < dur_hw durable, va >= ws_lw workspace, between them the gap); va_give_locked_ files a
+  freed span by band_of and coalesces only inside one band; contraction retreats a frontier only over granules that
+  lie wholly in that band's free list; harvest and the census classify granules by the same compares (1185, 3310);
+  funding takes its kind from the caller at alloc (fund_span_locked_ at 776: the donor's span is funded
+  workspace) and from band_of at the reclaim paths (1833, 2661); per-granule funding (funding_refs,
+  funded_granule_bytes_[kind]) is unambiguous only while a granule backs spans of one kind -- why the donor takes
+  whole granules. THE DESIGN -- LENT RUNS, the expandable-segment answer inside the bands:
+  1. VmmSpace::lent_runs_ (base -> bytes, whole granules, inside durable territory): the donor path records its run
+     (the same extent it takes today -- no new size), returns Span{base, align_up(bytes, 512)}, and gives the run's
+     tail to the free list. band_of_locked_ answers workspace for an address in a lent run (one map lookup after
+     the frontier compares; only when the address is in durable territory and the map is non-empty).
+  2. The tail and every later free inside the run file in the WORKSPACE free list (band_of), so the next workspace
+     carves pack into the lent granules at 512 by the band path's own walk; coalescing never crosses a lent run's
+     edge (a block spanning a run's edge would hand durable addresses to workspace asks, the hazard the comment at
+     va_give names for the frontier).
+  3. Return: when a give leaves one workspace free block covering the whole run, it leaves the workspace lists,
+     the run is erased, and it is given again -- now band_of durable, coalescing into durable territory. No timer, no
+     sweep: the free that empties the run returns it.
+  4. Granules of a lent run back only workspace spans, so per-granule funding stays one kind (the comment at 576's
+     constraint kept). Contraction of the durable frontier stops at a lent run (its granules are not in the durable
+     free list). Harvest and the census read the band through band_of (one classifier, rule #2), so lent granules
+     count as workspace -- their true kind.
+  5. A counter: donor carves, lent runs live and peak, returns -- on the [vmm] stats and the run's line, so the
+     donor's frequency is read per card (step 0 of the reading this item asked for).
+  COST: one map lookup in band_of for durable addresses while any run is lent (zero runs: the compares only).
+  RISK READ: every dur_hw / ws_lw reader (48 sites) is a frontier compare; the three that classify an address
+  (band_of, harvest 1185, census 3310) must route through band_of; the frontier movers (extend, contract,
+  band_frontier_free, band_largest_va) work on free-list blocks of their own band, which a lent run never is in.
+  TO WRITE after E45's deploy (one build for both would have held E45's proof behind this one).
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

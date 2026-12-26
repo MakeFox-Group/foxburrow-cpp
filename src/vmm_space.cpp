@@ -781,8 +781,16 @@ void VmmSpace::return_lent_run_if_free_locked_(std::uintptr_t va) noexcept {
     };
     if (held_in(live_spans_) || held_in(retiring_spans_)) return;
     // (`run` points into lent_runs_: read before the erase, never after)
-    assert(lent_bytes_ >= run->second && "lent_bytes_ below a lent run it counts");
-    lent_bytes_ -= std::min(lent_bytes_, run->second);
+    if (lent_bytes_ < run->second) {
+        // (an accounting defect: said, the figure zeroed rather than wrapped -- never silent)
+        try {
+            spdlog::error("[vmm] dev={} lent_bytes {} below the lent run {:#x}+{} it counts", device_, lent_bytes_,
+                          lo, run->second);
+        } catch (...) {}
+        lent_bytes_ = 0;
+    } else {
+        lent_bytes_ -= run->second;
+    }
     lent_runs_.erase(lo);
     lent_returns_.fetch_add(1, std::memory_order_relaxed);
     // Every workspace free block inside the run (none starts before it and reaches in): out of the workspace lists
@@ -917,8 +925,9 @@ VmmSpace::AllocResult VmmSpace::alloc(std::size_t bytes, Band band, const std::s
             assert(granules_[gi].refs > 0);
             --granules_[gi].refs;
         }
-        va_give_clean_locked_(span.base, span.bytes);
+        // (out of the table before its VA comes back: E64's return asks whether anything still holds a lent run)
         live_spans_.erase(span.base);
+        va_give_clean_locked_(span.base, span.bytes);
         refund_settled_span_locked_(span);
         va_live_bytes_ -= span.bytes;
         reserved_peak_ = std::max(reserved_peak_,

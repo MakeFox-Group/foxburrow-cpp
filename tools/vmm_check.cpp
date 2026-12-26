@@ -1500,6 +1500,15 @@ bool case22(int dev) {
               "a run with a quarantined granule returns once nothing in it is held");
         check(quarantined.lent_returns == after.lent_returns + 1, "its return counted");
     }
+    // A retiring span holds its run until its fence lifts and the retirement gives its VA back
+    const auto r = sp.alloc(gran + 512, fb::VmmSpace::Band::workspace);
+    check(r.span.has_value() && sp.stats().lent_runs == 1, "a fourth run lent");
+    if (r.span) {
+        check(sp.release_span_fenced(*r.span, "lent-reader"), "a lent span retired behind a fence");
+        check(sp.stats().lent_runs == 1, "a retiring span keeps its run lent");
+        sp.lift_vacate_fence(r.span->base);   // (the lift settles the retirement: release_retired_va_locked_)
+        check(sp.stats().lent_runs == 0, "the run returns when the retirement gives its VA back");
+    }
     sp.release_span(*workspace.span);
     sp.release_span(*pin.span);
     check(sp.stats().va_live == 0, "lent VA returns completely after release");

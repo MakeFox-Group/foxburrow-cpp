@@ -3771,7 +3771,7 @@ Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, 
                                                        const PoolBlock& block, std::size_t asked,
                                                        cudaStream_t stream) const noexcept {
     // (a block past the reuse rule's ratio never serves the request, whatever else it is)
-    if (!foxburrow::plan::pool_block_serves(block.span.bytes, asked)) return BlockRefusal::too_large;
+    if (!foxburrow::plan::pool_block_serves(block.carved, asked)) return BlockRefusal::too_large;
     if (block.live) return BlockRefusal::live;
     if (block.quarantined) return BlockRefusal::quarantined;
     if (block.retiring) return BlockRefusal::retiring;
@@ -3874,7 +3874,7 @@ std::vector<std::size_t> Arena::pool_block_sizes_locked_(PoolId id, bool live_on
     for (const auto base : pool->second.blocks)
         if (const auto block = pool_blocks_.find(base);
             block != pool_blocks_.end() && (!live_only || block->second.live))
-            sizes.push_back(block->second.span.bytes);
+            sizes.push_back(block->second.carved);
     return sizes;
 }
 
@@ -3895,7 +3895,7 @@ TracedPoolGrowth Arena::traced_pool_growth(PoolId id) const {
     for (const auto base : pool->second.blocks)
         if (const auto block = pool_blocks_.find(base);
             block != pool_blocks_.end() && block->second.live && block->second.trace_free)
-            out.holders_live.push_back(block->second.span.bytes);
+            out.holders_live.push_back(block->second.carved);
     std::sort(out.holders_live.begin(), out.holders_live.end());
     return out;
 }
@@ -3923,7 +3923,7 @@ std::vector<std::size_t> Arena::execution_pool_waiting_sizes(const std::string& 
     for (const auto base : pool->second.blocks)
         if (const auto block = pool_blocks_.find(base);
             block != pool_blocks_.end() && !block->second.live && !block->second.cached)
-            sizes.push_back(block->second.span.bytes);
+            sizes.push_back(block->second.carved);
     return sizes;
 }
 
@@ -4106,7 +4106,7 @@ void Arena::drain_pool_caches_locked_() noexcept {
 void Arena::index_cached_block_locked_(PrivatePool& pool, const PoolBlock& block) noexcept {
     if (block.cached) return;
     try {
-        pool.cached_by_size.emplace(block.span.bytes, block.span.base);
+        pool.cached_by_size.emplace(block.carved, block.span.base);
     } catch (...) {
         // Out of memory for one index node: the block is cached but is not
         // found for reuse. Its ownership and retirement do not use the index.
@@ -4128,8 +4128,8 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
             // (a pool without ordinals names the block by its base, as the growth's line did; the stack is taken
             //  under the lock, as the growth's is: once a traced growth, a handful a job)
             spdlog::info("[pool-growth-holder] side=stage freed bytes={} stack:\n{}",
-                         (block.ordinal != 0 ? fmt::format("{}#{}", block.span.bytes, block.ordinal)
-                                             : fmt::format("{}@{:#x}", block.span.bytes, base)) +
+                         (block.ordinal != 0 ? fmt::format("{}#{}", block.carved, block.ordinal)
+                                             : fmt::format("{}@{:#x}", block.carved, base)) +
                              (std::this_thread::get_id() != block.taker ? " other-thread=1" : ""),
                          c10::get_backtrace(1, 40));
         } catch (...) {}
@@ -4518,7 +4518,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (!foxburrow::plan::pool_block_serves(it->first, reuse_asked)) break;
             const auto found = pool_blocks_.find(it->second);
             if (found == pool_blocks_.end() || !found->second.cached ||
-                found->second.span.bytes != it->first || found->second.pool != pool_id) {
+                found->second.carved != it->first || found->second.pool != pool_id) {
                 // The block left the cache (or the pool) since it was indexed.
                 it = pool.cached_by_size.erase(it);
                 continue;
@@ -4568,11 +4568,11 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (the pool trace's other half: a smaller request taking a block of the traced size is invisible to
             //  the growth record, and it is what makes the NEXT request of that size grow the pool. Logged once
             //  the reuse is complete; a record that fails is lost, never the allocation.)
-            if (pool.execution_workspace && block.span.bytes > reuse_asked)
+            if (pool.execution_workspace && block.carved > reuse_asked)
                 if (const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
-                    threshold && block.span.bytes >= threshold) {
+                    threshold && block.carved >= threshold) {
                     try {
-                        spdlog::info("[pool-reuse] side=stage asked={} block={} stack:\n{}", bytes, block.span.bytes,
+                        spdlog::info("[pool-reuse] side=stage asked={} block={} stack:\n{}", bytes, block.carved,
                                      c10::get_backtrace(1, 40));
                     } catch (...) {}
                 }
@@ -4611,7 +4611,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             for (const auto base : pool.blocks) {
                 const auto found = pool_blocks_.find(base);
                 if (found == pool_blocks_.end() || found->second.pool != pool_id ||
-                    found->second.span.bytes < reuse_asked)
+                    found->second.carved < reuse_asked)
                     continue;
                 const auto state = fitting_block_state_locked_(pool, base, found->second, reuse_asked, stream);
                 passed[static_cast<std::size_t>(state)] = true;
@@ -4620,15 +4620,15 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 //  any pool -- a graph pool counts no ordinals, so its first smallest live block)
                 if (const auto& b = found->second; state == BlockRefusal::live &&
                     (pool.execution_workspace ? b.ordinal != 0 : said) &&
-                    (holder_base == 0 || b.span.bytes < holder_bytes ||
-                     (b.span.bytes == holder_bytes && b.ordinal < holder_ordinal))) {
+                    (holder_base == 0 || b.carved < holder_bytes ||
+                     (b.carved == holder_bytes && b.ordinal < holder_ordinal))) {
                     holder_base = base;
                     holder_ordinal = b.ordinal;
-                    holder_bytes = b.span.bytes;
+                    holder_bytes = b.carved;
                 }
                 // (allocate is noexcept: a listing that fails is lost, never the allocation)
                 if (said) try {
-                        held += fmt::format(" {}:{}", found->second.span.bytes,
+                        held += fmt::format(" {}:{}", found->second.carved,
                                             kBlockRefusalNames[static_cast<std::size_t>(state)]);
                     } catch (...) {}
             }
@@ -4865,7 +4865,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (designated: every other field its default -- live, nothing cached or held; E45's ordinal is set at
             //  the growth's commit, its taker here)
             pool_blocks_.emplace(s.base, PoolBlock{
-                .pool = pool_id, .span = s, .stream = stream,
+                .pool = pool_id, .span = s, .carved = std::min(s.bytes, align_up(bytes)), .stream = stream,
                 .off_phase = load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0,
                 .off_thread = self, .taker = self});
             pool.blocks.insert(s.base);

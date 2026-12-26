@@ -1907,6 +1907,13 @@ private:
     struct PoolBlock {
         PoolId pool;
         Span span;
+        // (E45) the bytes the block was carved for -- its ask aligned as the arena aligns one (512), the size the
+        // plan's PoolSimulation gives the block -- and the size every reuse decision reads (the cache's index, the
+        // reuse rule, the census, a holder). The span is what the space returned and what the release gives back:
+        // a workspace carve the durable band lends spans whole granules (VmmSpace::va_take_locked_'s donor path,
+        // E59), so a 208 KiB block filed at its 2 MiB span refused every ask under a quarter of that (the reuse
+        // rule's ratio) and the pool grew a block an ask where its plan reused one. Never more than the span.
+        std::size_t carved = 0;
         cudaStream_t stream = nullptr;
         bool live = true;
         bool ready = false;

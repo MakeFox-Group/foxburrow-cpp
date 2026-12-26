@@ -4401,6 +4401,24 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   expandable segments, CUDA's cuMemCreate granularity guidance). Read first: how often the donor path runs on each
   card (no counter today: one is the first step) and the three constraints the comment at 576 names (execution-kind
   funding kept unambiguous per granule).
+  RESEARCH 1 (12-26 02:4x, web). The 2 MiB is the driver's: cuMemGetAllocationGranularity reports 2 MB on
+  consumer cards under CUDA 12 (NVIDIA forum, "Virtual memory management minimum granularity",
+  forums.developer.nvidia.com/t/268699). Finer physical granules exist only with a MODIFIED driver: vAttention
+  (arXiv 2405.04437) patches the open UVM driver for 64 KB allocations, which this fleet cannot take (no
+  platform changes without the owner; same driver on every burrow). So sub-granule packing is the allocator's job in
+  its VA. PyTorch's expandable segments do it by mapping fixed pages (2 MiB for small blocks, 20 MiB for large)
+  under ONE contiguous VA range a stream and splitting / merging blocks inside the mapped pages, so small
+  allocations share granules (PyTorch devlog, 2026-06-01, "When does fragmentation occur in the CUDA caching
+  allocator?", docs.pytorch.org/devlogs/eager/2026-06-01-cuda-caching-allocator/). GMLake (ASPLOS 2024, arXiv
+  2401.08156) stitches non-contiguous physical chunks into one VA range for large blocks, and reports that
+  fine-grained stitching costs too much map overhead -- the wrong direction for many small blocks. Xema (arXiv
+  2607.11136) notes that expandable segments' reserved peak still depends on allocation order, which a plan
+  removes here. CONCLUSION SO FAR: the band design already packs small asks into shared granules (the workspace
+  band, at 512); the donor path alone does not. Option (a) -- the donor LENDS a granule run to the workspace band as
+  its territory, later workspace carves pack into it, and the run goes back when it empties -- is the expandable-
+  segment answer inside the existing bands. (b) is a sibling allocator inside the pool (rule #2 against it). (a)
+  is the candidate; next: read extend_band_locked_ and the band free lists for how lent territory would be held and
+  returned, and count donor carves per card (the counter) to size the problem before writing.
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

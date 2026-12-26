@@ -698,11 +698,12 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         const auto states = plan_input(inputs[0], states_sizes, symbols);
         const auto all_condition = plan_input(condition_like, condition_sizes, symbols);
         // (E65) The second pass's latents are the first pass's outputs: stage inputs, on the card before the stage
-        // starts -- made before the program's scope, as the text states are (the request's trace still records them,
-        // their layouts symbolic: the audio is also this stage's output at slot 1), so its program holds no input
-        // site the run never allocates (inside it, after the maps, the cursor passed them as skipped and every later
-        // lifetime moved: skipped 3, conflicts 13 on 126 of 127 second passes). The first pass's are CPU-prepared
-        // noise the run uploads after the maps (fb::arriving_input): made inside the trace, in that order.
+        // starts -- made before the MetaAllocationTraceScope, as the text states are (the request's trace still
+        // records them, their layouts symbolic: the audio is also this stage's output at slot 1), so its program
+        // holds no input site the run never allocates (inside it, after the maps, the cursor passed them as skipped
+        // and every later lifetime moved: skipped 3, conflicts 13 on 126 of 127 second passes). The first pass's
+        // are CPU-prepared noise the run uploads after the maps (fb::arriving_input): made inside the trace, in
+        // that order.
         torch::Tensor video = refining ? plan_input(inputs[2], video_sizes, symbols) : torch::Tensor{};
         torch::Tensor audio = refining ? plan_input(inputs[3], audio_sizes, symbols) : torch::Tensor{};
 

@@ -4430,8 +4430,22 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   FIX (df2bdec6): the second pass's latents are made BEFORE the trace (as the text states and the condition rows
   are: stage inputs, no program site); the first pass's CPU noise stays inside, after the maps, in the run's
   order. The run's refine noise (CPU-prepared, h3_randn on kCPU) now uploads through fb::arriving_input (the Input
-  scope: the run side of the plan's meta_input), as the first pass's does. Audit and build running; then the same
-  repro on the new binary: the second pass at skipped 0, conflicts 0.
+  scope: the run side of the plan's meta_input), as the first pass's does.
+  BUILT (df2bdec6): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 01:3x (pid 236629).
+  PROVEN ON THE REPRO (the same job, seed 6502): the second pass reads skipped=0 conflicts=0 unplanned=0
+  inputs=2; the first pass unchanged at 0/0, inputs=4.
+  AUDIT 1 (df2bdec6 + e7a9c9d1): no CRITICAL/HIGH. Two MEDIUMs PLAUSIBLE, to settle by measurement: the second
+  pass's latents made before the program's scope might carry constant layouts, so (a) the audio output's slot-1
+  planned sizes / strides / storage would freeze and (b) the upscaler's sites lose their symbolic sizes -- a
+  template at another geometry wrong. Against it: allocations made before MetaAllocationTraceScope are recorded
+  by the request's own trace (the plan trace's `T 1` segment holds the text states' [1,107,5120] with its
+  descriptor), and h3_vae_decode makes its latent the same way and verifies clean. SETTLING: tools/testset/
+  e65_sizes.ini (six two-pass jobs, 896-1152 wide, 25 and 33 frames) -- template answers verified against
+  traces (a constant would discard, or differ at slot 1). LOW -- the comment's "as the text states are" (the
+  audio is also an output): to reword with the measurement's result. LOW -- LTX DiT's context and guide made
+  outside the scope while the run transfers ctx: ANSWERED by the sweep -- of 757 ltx_dit_sample runs since 12-23
+  only E46's one shows unplanned allocations, so no upload goes unplanned there. The fbcache commit verified
+  correct (the owner on the sampling thread, the formats, the include).
 - [ ] **E64** (FOUND 12-26 00:3x, E45's cause reading) **a workspace carve the durable band lends holds whole granules
   per block.** VmmSpace::va_take_locked_'s donor path (vmm_space.cpp 573-607) gives each workspace span that the
   workspace band cannot place a run of whole 2 MiB granules, align_up(bytes, gran_), so a pool of small blocks

@@ -4378,6 +4378,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (no allocation of the program leaves the region); (b) only stops the revocation. To read first: the retry ladder
   the shim runs (cuda_allocator.cpp, wait_out_capture / the reclaim rungs) and whether the arena may block on pending
   events under its lock where the region block is made.
+  SETTLED 19:1x: (a) without any wait. The owner's rule forbids waiting after acceptance
+  (no-waiting-after-acceptance: alloc-path sleeps are policy violations), and the arena has no blocking drain by
+  design. But the refused allocation IS retried: the shim's ladder (FbCudaAllocator::allocate: make_room evicts and
+  settle_pending sweeps retired frees, no wait) calls allocate again for the same bytes, and the region's
+  `unserved` marker already recognises that retry -- it sent it to the pool. WRITTEN: MakingRefused also marks the
+  pending retry as the region's making (StageRegion::unserved_making, its offset, its prepared-ness, whether it
+  counted a run-only); the retry branch makes the region again at that offset (making_retry; the cursor already
+  passed the op) instead of the pool; a retry that makes it takes back the refusal's region_refused and run-only
+  counts (nothing of the program went to the pool), keeping only `retries` (E38: disturbed, never defective); a
+  retry refused again is counted once. A refusal the ladder cannot cure ends as it did (region_refused stands, the
+  variant revoked, the stage's OOM path).
 - [ ] **E61** (FOUND 12-25 17:3x, the E40 re-audit; PRE-EXISTING) **a training graph plan still counts the operators'
   library workspace beside its pool in admission.** StageResourcePlan::workspace_bytes() adds
   library_workspace_bytes (the largest operator workspace, MetaOperatorPlanningScope's running max) to every plan

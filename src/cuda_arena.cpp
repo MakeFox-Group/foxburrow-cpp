@@ -3074,6 +3074,16 @@ struct Arena::StageRegion {
     //  input's retry is an arrival unless RunOnly, a non-input's never is. A CPU-prepared input's site: Kept to the
     //  end, else RunOnly, E41)
     PoolClass unserved_class = PoolClass::RunOnly;
+    // E62: the pending match was the region's own making, refused by the card for the moment (MakingRefused): its
+    // retry -- the caller's reclaim ladder, which evicts and settles freed blocks, never waits -- makes the region at
+    // that match's offset again instead of taking the pool, and a retry that makes it takes back the refusal's
+    // counts (region_refused, its run-only): a correct plan is not revoked for one moment's refusal. Its offset and
+    // whether the refusal counted a run-only allocation (a CPU-prepared input's or a program instance's, not a stage
+    // input's arrival).
+    bool unserved_making = false;
+    std::size_t unserved_making_offset = 0;
+    bool unserved_making_prepared = false;
+    bool unserved_making_run_only = false;
     // E42: the pool's blocks beside the region, by base, with the class that carved them -- kept after their free: a
     // cached block's reuse is segregated by them (block_serves; an off-program block's phase is the pool block's own,
     // PoolBlock::off_phase) -- and the bytes each class has carved, what the claim counts of it, live or cached
@@ -4247,14 +4257,17 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     std::size_t making_offset = 0, making_bytes = 0;
     bool making_input = false;   // (the match making the region was an arriving input's)
     bool making_prepared = false;   // (and its site a CPU-prepared input's: a program instance, E41)
+    bool making_retry = false;   // (E62: the retry of a refused making: its refusal is counted already)
     // (a call that set out to make the region and returns without it -- the card refused it now, the pool closed
     //  meanwhile -- leaves that allocation to the pool: the caller's retry (its reclaim ladder, a capture's wait)
     //  takes the pool, the cursor already past its op; a later first match makes the region)
     struct MakingRefused {
         std::shared_ptr<StageRegion>& making;
+        const std::size_t& offset;
         const std::size_t& bytes;
         const bool& input;
         const bool& prepared;
+        const bool& retry;
         ~MakingRefused() {
             if (!making || !making->span.empty()) return;
             making->unserved = bytes;
@@ -4262,10 +4275,16 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (its retry's class; a stage input's arrival is never run-only, a CPU-prepared one's is the program's)
             const bool arrival = input && !prepared;
             making->unserved_class = arrival ? PoolClass::Input : PoolClass::RunOnly;
+            // (E62: its retry makes the region again; a refused retry is counted once, at the first refusal)
+            making->unserved_making = true;
+            making->unserved_making_offset = offset;
+            making->unserved_making_prepared = prepared;
+            if (retry) return;
+            making->unserved_making_run_only = !arrival;
             ++making->counts.region_refused;
             if (!arrival) ++making->counts.run_only;
         }
-    } making_refused{making, making_bytes, making_input, making_prepared};
+    } making_refused{making, making_offset, making_bytes, making_input, making_prepared, making_retry};
     // (the region branch walked this allocation, on the stage's thread: only such a one may carry the cursor's
     //  pending match line into the run trace; any other leaves it pending for the stage's own allocation)
     bool walked = false;
@@ -4289,7 +4308,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (this allocation is the pending match's retry: the same size and kind, from the stage's thread)
             const bool retry = program && r.unserved == aligned && r.unserved_input == input;
             // (anything else from the stage's thread: no retry; another thread's says nothing of it)
-            if (program && !retry) r.unserved = 0;
+            if (program && !retry) {
+                r.unserved = 0;
+                r.unserved_making = false;   // (E62: a refused making's retry is its next allocation or none)
+            }
             const auto to_end_before = r.cursor->to_end();
             // (a shadow placement waits for this allocation's own retry only)
             if (program && !retry) r.shadow_pending = false;
@@ -4300,6 +4322,21 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             } else if (off) {
                 ++r.counts.off_program;
                 t_pool_class = PoolClass::Off;
+            } else if (retry && r.unserved_making && r.span.empty() && !r.shadow) {
+                // (E62: the retry of the region's refused making: the region made again at that match's offset,
+                //  this call growing the pool by it, as the first match's call set out to -- the cursor already
+                //  passed the op, so its offset is the one kept)
+                ++r.counts.retries;   // (E38: a retried allocation disturbs the run's verdict, never its proof)
+                r.unserved = 0;
+                r.unserved_making = false;
+                making = pit->second.region;
+                making_offset = r.unserved_making_offset;
+                making_bytes = aligned;
+                making_input = input;
+                making_prepared = r.unserved_making_prepared;
+                making_retry = true;
+                bytes = r.cursor->offsets().plan.region;
+                served = true;
             } else if (retry) {
                 ++r.counts.retries;   // (E38: a retried allocation is counted again: the run's verdict is disturbed)
                 r.unserved = 0;   // (the retry of a match the pool served: the cursor already passed it)
@@ -4962,6 +4999,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 throw;
             }
             ++making->counts.matched;
+            if (making_retry) {
+                // (E62: the region made by its refused making's retry: the refusal's counts taken back -- its
+                //  allocation is served in the region after all, nothing of the program went to the pool)
+                --making->counts.region_refused;
+                if (making->unserved_making_run_only) --making->counts.run_only;
+                making->unserved_making_run_only = false;
+            }
             out.span = Span{base, making_bytes};
         } catch (...) {
             // (the region is made but its first sub-span cannot be recorded: the region serves no more, and this

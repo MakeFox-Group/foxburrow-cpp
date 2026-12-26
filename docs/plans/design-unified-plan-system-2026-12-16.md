@@ -4091,6 +4091,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   operations" corrected; the store's cost (a full fence, under the arena's mutex) said. Kept: the overdraft
   line's read in the same order as the rest (a cold path; consistency). Comments only: the binary being built is
   unchanged by them.
+  CAUSE FOUND 12-26 01:4x (through E45 and E64): THE DONOR PATH. E37's own 12-23 readings name it without the code:
+  "nearly every span alone in its granules, 1.8 MiB a span" (moss_text_encode, cuda0, 09:17-09:20) right after the
+  13.9 GB H3 eviction whose spans were "funded by crossing granules from the durable band" (xband +610). A
+  workspace ask the workspace band could not place took whole granules of durable territory for itself
+  (VmmSpace::va_take_locked_ 573-607, span = align_up(bytes, 2 MiB)), so each span sat alone in its granules --
+  the slack -- and the pool, filing the block at that span, refused smaller asks and grew more of them (E45's
+  cascade, more slack). Both are fixed: E45 (006d1246, the pool's reuse reads the carved bytes) and E64 (f3930bcd
+  and its four audit rounds: the durable band LENDS the run, the span is the ask, later carves pack into the
+  run's tail, the run returns when empty), deployed together to glucose 12-26 01:10. E37 CLOSES WITH E64's prod
+  proof: workspace granule_slack_peak_mib near 2 MiB on the stages that crossed bands (the slack figure 50-1,347
+  MiB on 12-23), lent runs returning to 0.
 - [x] **E38** (CLOSED 12-23 05:13: on 4cc01754, 3.7 h from cold, run_verify_answers 166, run_verified 107, misses 0,
   unsettled 0; moss_dit_sample 1.7 R3 a key against ~29 a key before E38, the recurrence on existing keys gone, R3
   following the new-key rate as the proof below asked; 0 discards, 0 settle differences in 11,222 checks, 0

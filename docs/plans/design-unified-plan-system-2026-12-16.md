@@ -4441,8 +4441,12 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   0; if not, the same pool-held double count, to drop the same way.
   READING 19:4x (job 35846428, on 00dd2dce): the planned workspace fell from 153,092,096 B to 117,440,512 B (the
   operators' 35.6 MiB term gone), but the run's workspace peak is still 0 -- 112 MiB is still funded beside a graph
-  plan whose every allocation is the pool's. E61 STAYS OPEN: which term it is (input_copy_bytes, transient_load_bytes
-  or output_bytes in the sum branch) to read from the plan, then the same rule.
+  plan whose every allocation is the pool's. READ 19:5x: it is transient_load_bytes -- the weight loads' scratch
+  (sdxl_train_unet_model's, and add_sdxl_clip_residency's for the text encoders: "each load's scratch its own pool,
+  held to the stage's end", E42), funded for a COLD load of the UNet and the encoders; job 35846428's weights were
+  resident, so nothing loaded and the peak read 0. That term is right (a cold run needs it), not a double count.
+  THE DOUBLE COUNT IS FIXED AND PROVEN (the 35.6 MiB operators' term gone, no overdraft from it). E61 stays open
+  only for the Anima output_bytes check above, read at the next Anima training job.
   AUDITED in four passes (LOW: the proxy -> the marker; NITs: the marker read in both branches, the store's
   refusal, its message and comment): 0824c9d3, 970ae1aa, 000a3548, 00dd2dce, 1878a0b9. BUILT (00dd2dce; 1878a0b9 a
   comment and an include): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 17:54. To prove:

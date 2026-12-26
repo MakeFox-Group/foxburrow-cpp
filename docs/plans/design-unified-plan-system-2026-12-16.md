@@ -4465,8 +4465,21 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   territory figures counted lent runs durable while the census rows count them workspace (moved); a lookup a
   granule in the census and harvest under mu_ (LentWalk: one ordered pass over the runs a chunk); a clamped
   subtraction (an assert). NITs -- comments that still said a donor span is whole granules (vmm_space.cpp,
-  cuda_arena.cpp's borrowed_tail); lent_unrecorded on the minute line. ALL FIXED in 76fea767. Re-audit and build
-  running; then vmm_check (daemon stopped, owner-authorised) and deploy.
+  cuda_arena.cpp's borrowed_tail); lent_unrecorded on the minute line. ALL FIXED in 76fea767.
+  RE-AUDIT (76fea767): two MEDIUMs in the coverage walk -- it skipped a free block lying inside a quarantined
+  granule (left in the workspace list after the return, in durable territory) and counted a quarantined granule as
+  covered over a span still held in it; LOWs -- the return asked only at a workspace give (a quarantine or a span
+  wholly over quarantined granules never re-asked), the territory subtraction unguarded, case 22 at the budget
+  exactly with no slack and one chunk assumed, the quarantine path untested; NIT -- `run` read before the erase.
+  REDESIGNED (d3d56833): the return rests on what HOLDS a run, not on what covers it -- no live (vacant included)
+  or retiring span with its base inside it (every span in a run is carved inside it, so a base test finds them all;
+  a quarantined granule holds nothing, its VA leaked and counted as before) -- asked at the end of
+  va_give_clean_locked_, where every span's VA comes back (release, retirement, unwind), never in va_give_locked_
+  (va_take gives a carve's remainders before its span is live: a return there would hand back the run being
+  carved from); every workspace free block inside the run re-given clean as durable; retirement leaves its table
+  before its VA comes back; the territory figures clamp; case 22 releases the hole before the workspace span (slack),
+  requires one chunk, reads coalescing from the durable band's largest free run, and tests the quarantine path.
+  Audit 3 and build running; then vmm_check (daemon stopped, owner-authorised) and deploy.
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

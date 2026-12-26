@@ -4449,6 +4449,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (band_of, harvest 1185, census 3310) must route through band_of; the frontier movers (extend, contract,
   band_frontier_free, band_largest_va) work on free-list blocks of their own band, which a lent run never is in.
   TO WRITE after E45's deploy (one build for both would have held E45's proof behind this one).
+  WRITTEN (f3930bcd, 12-26 01:0x): lent_runs_ / lent_bytes_ and lent_run_locked_ (vmm_space.hpp); band_of's one
+  exception; the donor records the run, returns Span{base, bytes} and gives the tail (a run it cannot record is the
+  whole extent as before, counted lent_unrecorded); va_give's same_run guard on both coalesces and THE RETURN; harvest
+  (lent granules the borrower's, dist 0) and the census through the same lookup; abandon clears; Stats lent_runs,
+  lent_bytes, lent_carves, lent_returns, lent_unrecorded, on the [vmm] report and [alloc-outcomes] (lent=NxMiB
+  lent_carves= lent_returns=). The alloc's granule refs and funding now cover the ask, not the run. Audit and build
+  running.
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

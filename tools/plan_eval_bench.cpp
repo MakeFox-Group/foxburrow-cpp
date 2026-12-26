@@ -506,6 +506,19 @@ int main(int argc, char** argv) {
                             ++walk_totals.walks;
                             walk_totals.asked += w.asked;
                             if (w.defect()) ++walk_totals.defects;
+                            // (E45: the diagnostics' record -- the every-pass replay [plan-growths] reads -- holds
+                            //  exactly the allocations a perfect run walks, or its ordinals are not the run's)
+                            std::vector<foxburrow::plan::ReplayAllocation> record;
+                            (void)sv.variant->evaluate(bindings, cuda, &record, nullptr, /*settle=*/false);
+                            const auto recorded = static_cast<std::uint64_t>(
+                                std::count_if(record.begin(), record.end(),
+                                              [&](const auto& a) { return a.sim == *sim && a.bytes != 0; }));
+                            if (recorded != w.asked) {
+                                ++walk_totals.defects;
+                                std::printf("    draft %zu sim %u: the record holds %llu allocations, the walk %llu  "
+                                            "RECORD DEFECT\n", d, *sim, static_cast<unsigned long long>(recorded),
+                                            static_cast<unsigned long long>(w.asked));
+                            }
                             if (!w.asked) ++walk_totals.empty;
                             std::printf("    draft %zu sim %u: a perfect run walked %llu allocations: matched %llu, to "
                                         "the end %llu, missed %llu, skipped %llu, loops unreached %llu%s%s\n", d, *sim,

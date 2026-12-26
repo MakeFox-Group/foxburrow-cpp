@@ -6641,6 +6641,14 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     (`guides(index)`, the uncond_skip blocks run_blocks(branch_at, ...)) or another -- is OPEN (E45 b); it does not
     move the first difference (ordinal 1454 lies inside the first sampler step, before any branch can differ), so
     the holder reading stands on it.
+    E45 b RESOLVED 12-26 01:3x: FIRST-BLOCK-CACHE. The 12-25 reading looked for `[moss] fbcache:` by the job's id; the
+    line carries none. In the stage's window (20:26:18.77-24.58, cuda1) the line at 20:26:24.483 reads "fbcache: 4
+    of 60 forwards skipped the stack (thr=0.035 warmup=6 maxskip=1 taylor=1)" ([moss] fbcache = true since 11-26):
+    four skipped DiT stack forwards at ~1,218 allocations each are the 4,874 the run did not make, and the cursor's
+    skipped=44 counts their planned loop instances. The skip is data-dependent (the first block's residual against
+    the threshold), so the plan, traced on Meta, holds every forward: an upper bound the run stays inside -- a run
+    making fewer of the program's allocations, never more, and its pool growths within the plan's. Not a defect.
+    The diagnostic gap that hid it is closed (the commit after 75932da3): both fbcache lines now carry owner=<stage>.
     DEPLOYED to glucose 21:29:21 (pid 3912074, store build d65ba95f; boot workspace measured 33,554,432 B, 0
     [error]). The watch catches [plan-growths]; the next one names the plan's holders beside the run's.
   - E45 READING 12-26 00:3x -- THE CAUSE (glucose 3f135e55, store 8b12bbe2; the defect watch's two [plan-growths]

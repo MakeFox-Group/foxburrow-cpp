@@ -3093,14 +3093,15 @@ struct Arena::StageRegion {
     struct Carver {
         PoolClass kind = PoolClass::RunOnly;
         std::size_t filed = 0;   // (the bytes this block was filed at, given back at its release)
-        std::size_t tail = 0;    // (its span past them: a lent granule run's tail, given back with it)
+        std::size_t tail = 0;    // (its span past them, given back with it: 0 since E64 but a run unrecorded)
     };
     std::unordered_map<std::uintptr_t, Carver> block_class;
     std::size_t class_carved[4] = {0, 0, 0, 0};
-    // (E59) what the space's lent whole granules hold past the asks a declared class's blocks were carved for: a
-    // workspace carve the durable band lends (VmmSpace::va_take_locked_'s donor path) spans whole granules, the plan's
-    // asks do not -- live (given back at each block's release) and its peak, said on the run's line, filed to no
-    // class
+    // (E59) what a declared class's blocks' spans hold past the asks they were carved for: a workspace carve the
+    // durable band lent (VmmSpace::va_take_locked_'s donor path) spanned whole granules -- since E64 the span is the
+    // ask and the run's tail is the workspace free list, so this reads 0 but for a run the space could not record
+    // (lent_unrecorded: the whole extent, as before) -- live (given back at each block's release) and its peak, said
+    // on the run's line, filed to no class
     std::size_t borrowed_tail = 0, borrowed_tail_peak = 0;
     foxburrow::plan::StageRunCounts counts;
     static std::size_t bytes_of(std::size_t bytes) noexcept { return bytes; }
@@ -3150,12 +3151,12 @@ struct Arena::StageRegion {
     // instance kept to the stage's end, never freed while the region runs (one freed and asked again larger carves
     // past the kept term: undeclared, said, never silent), so the kept class carves its asks -- each block filed at its
     // carving ask aligned as the arena aligns one (512), the plan's measure. NOT at the span the space returned: a
-    // workspace carve the durable band lends spans whole granules (E59: two 1,612.10 MiB kept frames filed at 1,614
-    // each, 3.8 MiB past a term that was exact), a tail that depends on where the space found room, never on the
-    // program -- held apart (borrowed_tail) and said; each off-program phase carves what its own load measure's
-    // pool grows (MetaLoadMeasure::held; a stage's several loads add up, each its own pool); the run-only class is the
-    // residual's measure, and a run proves its variant only with none (region_verdict) -- filed at its whole span,
-    // the tail included: a residual measured is overstated, never under.
+    // workspace carve the durable band lent spanned whole granules (E59: two 1,612.10 MiB kept frames filed at 1,614
+    // each, 3.8 MiB past a term that was exact; since E64 only a run the space could not record), a tail that depends
+    // on where the space found room, never on the program -- held apart (borrowed_tail) and said; each off-program
+    // phase carves what its own load measure's pool grows (MetaLoadMeasure::held; a stage's several loads add up,
+    // each its own pool); the run-only class is the residual's measure, and a run proves its variant only with none
+    // (region_verdict) -- filed at its whole span, the tail included: a residual measured is overstated, never under.
     void note_pool_block(std::uintptr_t base, std::size_t held, std::size_t asked, PoolClass kind) noexcept {
         const auto file = [&](PoolClass k) {
             return k == PoolClass::RunOnly ? held : std::min(held, fb::align_up(asked, fb::kAlign));

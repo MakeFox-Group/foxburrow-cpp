@@ -1426,6 +1426,74 @@ bool case21(int dev) {
     return borrowed.span.has_value();
 }
 
+// E64: a workspace ask the workspace band cannot place borrows a run of whole durable granules -- LENT: the span is
+// the ask, later workspace asks pack into the run's tail, coalescing stops at a run's edge, and the run goes back to
+// durable territory when the last thing in it is freed.
+bool case22(int dev) {
+    std::printf("case 22: a lent granule run packs workspace asks and returns when it empties\n");
+    RT(cudaSetDevice(dev));
+    const std::size_t mib = std::size_t(1) << 20;
+    fb::VmmSpace sp;
+    const auto rep = sp.init(dev, 256 * mib, 1);
+    if (!rep.ok) return false;
+    const std::size_t gran = rep.granularity;
+    // A durable hole behind a live durable pin, and the rest of the VA the workspace band's, held by a live span, so
+    // the band can neither place nor extend (no gap left) and every later workspace ask goes to the hole
+    if (rep.va_reserved <= 204 * mib) return false;
+    const auto donor = sp.alloc(200 * mib, fb::VmmSpace::Band::durable);
+    const auto pin = sp.alloc(4 * mib, fb::VmmSpace::Band::durable);
+    const auto workspace = sp.alloc(rep.va_reserved - 204 * mib, fb::VmmSpace::Band::workspace);
+    if (!donor.span || !pin.span || !workspace.span) return false;
+    sp.release_span(*donor.span);
+    const auto before = sp.stats();
+    // Two lent runs, VA-adjacent or not: each ask one granule and 512 bytes, so each run is two granules
+    const auto first = sp.alloc(gran + 512, fb::VmmSpace::Band::workspace);
+    const auto second = sp.alloc(gran + 512, fb::VmmSpace::Band::workspace);
+    bool ok = first.span && second.span;
+    check(ok, "two workspace asks served through the durable hole");
+    if (!ok) return false;
+    const auto lent = sp.stats();
+    check(first.span->bytes == gran + 512 && second.span->bytes == gran + 512, "a lent span is its ask, not its run");
+    check(lent.lent_runs == 2 && lent.lent_bytes == 4 * gran, "two runs of two granules lent");
+    check(lent.lent_carves == before.lent_carves + 2, "two lent carves counted");
+    // A small ask packs into a run's tail instead of borrowing a third run
+    const auto packed = sp.alloc(512 * 1024, fb::VmmSpace::Band::workspace);
+    check(packed.span.has_value(), "a small workspace ask served");
+    const auto inside = [&](const fb::Span& s, const fb::Span& head) {
+        const auto run_lo = head.base & ~(gran - 1);
+        return s.base >= run_lo && s.end() <= run_lo + 2 * gran;
+    };
+    if (packed.span)
+        check(inside(*packed.span, *first.span) || inside(*packed.span, *second.span),
+              "the small ask packed into a lent run's tail");
+    check(sp.stats().lent_runs == 2, "packing borrowed no third run");
+    if (packed.span) RT(cudaMemset(reinterpret_cast<void*>(packed.span->base), 0x3c, packed.span->bytes));
+    RT(cudaMemset(reinterpret_cast<void*>(first.span->base), 0x5a, first.span->bytes));
+    RT(cudaDeviceSynchronize());
+    // Freeing a run's head while the packed ask still lives in it keeps the run; freeing the last returns it
+    const bool packed_in_first = packed.span && inside(*packed.span, *first.span);
+    sp.release_span(*first.span);
+    check(sp.stats().lent_runs == (packed_in_first ? 2u : 1u), "a run with a live span in it stays lent");
+    sp.release_span(*second.span);
+    check(sp.stats().lent_runs == (packed.span ? 1u : 0u), "an emptied run goes back, the held one stays");
+    if (packed.span) sp.release_span(*packed.span);
+    const auto after = sp.stats();
+    check(after.lent_runs == 0 && after.lent_bytes == 0, "every lent run returned once empty");
+    check(after.lent_returns == before.lent_returns + 2, "two returns counted");
+    check(after.lent_unrecorded == before.lent_unrecorded, "no run went unrecorded");
+    // The returned VA is durable territory again: the hole serves the durable ask it held before
+    sp.release_span(*workspace.span);
+    const auto refill = sp.alloc(200 * mib, fb::VmmSpace::Band::durable);
+    check(refill.span.has_value() && refill.span->base == donor.span->base,
+          "the returned runs coalesced back into the durable hole");
+    if (refill.span) sp.release_span(*refill.span);
+    sp.release_span(*pin.span);
+    check(sp.stats().va_live == 0, "lent VA returns completely after release");
+    sp.empty_cache();
+    check(sp.stats().physical == 0, "lent backing fully released");
+    return true;
+}
+
 // A stage over its plan is granted an overdraft while the card still honours
 // every other commitment, and refused -- with its claim unchanged -- only
 // when the card cannot fund it.
@@ -1546,6 +1614,7 @@ int main(int argc, char** argv) {
         ok &= case19(dev);
         ok &= case20(dev);
         ok &= case21(dev);
+        ok &= case22(dev);
         ok &= caseOD(dev);
     }
     if (!ok || g_failures.load() != 0) {

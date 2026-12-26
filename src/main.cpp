@@ -577,7 +577,8 @@ int main(int argc, char** argv) {
                             // being cited. CUMULATIVE — delta two lines.
                             //
                             "dur={}({})MiB ws={}({})MiB gap={}({})MiB "
-                            "gap_va={}MiB frontier={} xband={} lent={}x{}MiB lent_carves={} lent_returns={} "
+                            "gap_va={}MiB frontier={} xband={} "
+                            "lent={}x{}MiB lent_carves={} lent_returns={} lent_unrecorded={} "
                             "dur_ns={}x{}MiB "
                             "drv_calls={} allocs={} zero_call={} "
                             "rung={} rings={}x{}MiB",
@@ -602,6 +603,7 @@ int main(int argc, char** argv) {
                             st.frontier_moves, st.cross_band_takes,
                             // (E64: runs lent now; carves and returns cumulative)
                             st.lent_runs, st.lent_bytes >> 20, st.lent_carves, st.lent_returns,
+                            st.lent_unrecorded,
                             a->durable_unslotted().first,
                             a->durable_unslotted().second >> 20,
                             // CUMULATIVE, like drv_calls — delta two lines to

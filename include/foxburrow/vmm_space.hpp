@@ -951,6 +951,10 @@ private:
     // -- helpers, all called with mu_ held unless noted --
     std::optional<Span> va_take_locked_(std::size_t bytes, Band band) noexcept;
     void                va_give_locked_(Span s) noexcept;
+    // (E64) gives the lent run holding `va` back to durable territory when nothing of it is held any more: free
+    // blocks of the workspace list and quarantined granules cover it end to end (a quarantined granule never comes
+    // back, so it never holds the run's clean rest as workspace)
+    void                return_lent_run_if_free_locked_(std::uintptr_t va) noexcept;
     long                gindex_(std::uintptr_t p) const noexcept;   // -1 if not ours
 
     // THE BAND OF AN ADDRESS, DERIVED — never stored. A per-granule tag would

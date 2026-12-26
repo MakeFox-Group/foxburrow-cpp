@@ -4865,9 +4865,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 (!pool.region || self == pool.region->thread);
             // (designated: every other field its default -- live, nothing cached or held; E45's ordinal is set at
             //  the growth's commit, its taker here)
-            const std::size_t carved = std::min(s.bytes, align_up(bytes));
+            const std::size_t block_carved = std::min(s.bytes, align_up(bytes));
             pool_blocks_.emplace(s.base, PoolBlock{
-                .pool = pool_id, .span = s, .carved = carved, .stream = stream,
+                .pool = pool_id, .span = s, .carved = block_carved, .stream = stream,
                 .off_phase = load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0,
                 .off_thread = self, .taker = self});
             pool.blocks.insert(s.base);
@@ -4890,7 +4890,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (a region's own block is no growth past the cache -- the count below skips it too -- so no `g`; its
             //  `a` line is numbered in the trace and not in PrivatePool::allocations: a served stage only, which
             //  pool_replay.py does not replay)
-            note_run_allocation_locked_(pool, align_up(bytes), s.base, carved, walked, !making);
+            note_run_allocation_locked_(pool, align_up(bytes), s.base, block_carved, walked, !making);
         } catch (...) {
             // (a class filed for it goes with it: its carved bytes stay counted, overstated, never under)
             if (pool.region) pool.region->block_class.erase(s.base);

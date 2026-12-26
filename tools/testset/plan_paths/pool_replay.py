@@ -18,7 +18,7 @@ line (the user's free, not the cache's return). The real pool departs from that 
 events: pending, another stream's, not yet ready), a block is quarantined or retiring, a block of another class sits
 beside a region (E42), a load phase's blocks are given back (E36), or a cache is drained; none of these leaves a
 line. At every allocation the rule's choice (grow, or the block it takes) is set beside the real pool's (its `g`
-line, its block bytes):
+line, its block's carved bytes):
   - none departs: the real pool followed the rule on this run's sequence; a gap to the plan is the sequence's (the
     run's frees in another order than the plan's), not the allocator's;
   - the FIRST departure names the allocation where the real pool left the rule: read that allocation's neighbourhood
@@ -26,8 +26,10 @@ line, its block bytes):
     so later departures are counted against the real pool's choices; the resync cannot always restore the real free
     list (a real block the replay holds live is not taken from it), so a later departure MAY still be an echo, and
     only the first is evidence on its own.
-A trace without `g` lines (written before them) can only be compared by block size: a granule-rounded growth then
-reads as a departure, said as ambiguous.
+A trace without `g` lines (written before them) can only be compared by block size. Before 006d1246 its second field
+was the block's span, which a lent granule run rounds past the ask: such a growth reads as a departure, said as
+ambiguous. Since 006d1246 the field is the carved bytes, so a growth's block equals its ask and a larger block is a
+reuse.
 
 The user asserts with --shadow that the stage's region did not serve (its [plan-offsets-run] says served=0, as every
 shadow run does): a served region's sub-spans are logged as `a` lines too, though they are carved from the region
@@ -79,7 +81,7 @@ if len(segment) >= RUN_TRACE_MAX_LINES - 3:
 
 ALLOC = re.compile(r'a(\d+)/(\d+)')
 FREE = re.compile(r'f(\d+)')
-# (each allocation's record: asked, real block bytes, real grew -- grew is known once its `g` line is read or not)
+# (each allocation's record: asked, real block's carved bytes, real grew -- grew is known once its `g` line is read or not)
 allocations = []
 frees = []           # (position among the events, allocation number)
 events = []          # ('a', number) / ('f', number), in order
@@ -127,7 +129,8 @@ for kind, k in events:
     rule_reuses = i < len(free) and free[i] <= asked * a.ratio
     rule_choice = free[i] if rule_reuses else None
     if not has_growth_lines:
-        # (sizes only: a larger block where the rule grew is a granule-rounded growth or a larger block reused)
+        # (sizes only: a larger block where the rule grew is a larger block reused, or, in a trace before 006d1246,
+        #  a growth on a span rounded to whole granules)
         grew = block == asked and not rule_reuses
         if not rule_reuses and block > asked:
             ambiguous += 1

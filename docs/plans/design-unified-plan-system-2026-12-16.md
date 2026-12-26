@@ -5333,7 +5333,7 @@ text_encode conflicts 6 of 1,136 (to read, below); moss_dit_sample 40 of 1,695 a
 with held=1 (one 3.3 MiB span held past the pool's retirement, every one a SHADOW run, served=0 -- E51 below);
 skipped>0 on moss_dit_sample 828, sdxl vae_decode 1,043, h3_dit_sample 89 runs (the cursor skipping a planned site
 the run never asks: to read whether by design -- vae_decode's is skipped=1 on every run).
-- [ ] **E52** (FOUND 12-24 15:xx, the day's reading) **apply_emphasis's device program depended on the prompt's
+- [x] **E52** (CLOSED 12-26 01:5x: 1,226 sdxl text_encode runs 12-25 00:00 - 12-26 01:5x, conflicts=0 on every one) (FOUND 12-24 15:xx, the day's reading) **apply_emphasis's device program depended on the prompt's
   values, so a run left its plan's program.** Six sdxl text_encode runs (12-23 23:21 cuda0; 12-24 07:24-07:25
   cuda1, five consecutive jobs) conflicted, all shadow runs (served=0, skipped=1, conflicts=1): `site 402
   aten::clamp at 236544 +236544 meets site 397 aten::mul at 236544 +236544, placed 3 before` -- the fp16 last-net
@@ -5811,7 +5811,7 @@ as before; its coverage probes ran 1,265 R3 traces this boot against 264 jobs' (
 by design: no run checks a probe's answer). New keys an hour fell to about 11 (from 18): items 5 and 9 OPEN, 0
 discards, read again at the next reading. Template answer share: moss_dit_sample 98%, moss_text_encode 77%,
 moss_vae_decode 50%, vae_decode 60%, denoise_base 53%, rrdb 60%.
-- [ ] **E32** (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
+- [x] **E32** (CLOSED 12-26 01:5x: 0 "(unread)" R3 reasons on moss_dit_sample_hires (274 plans) and anima_dit_sample (32) over 12-25 - 12-26 01:5x; the only unread reasons that day are sdxl vae_decode / vae_encode's width and height, below) (FOUND 12-22 07:2x, this reading) **MOSS ops OVER-KEYED: every MOSS op's key holds the whole job.**
   A stored moss_vae_decode key (models/cache/plans/a4dd435c.../k/c1334114...key) holds `loras=3;lora.0=<hash>;
   lora.1=..;lora.2=..`, `steps=40`, `cfg_scale`, `denoising_strength`, `mask_blur`, `regional_mode`, `frames`, `fps`
   ... (key_generate_request: `reads_job` is true for EVERY MOSS op, image_family_resource_plan.cpp:721, and
@@ -5921,6 +5921,14 @@ moss_vae_decode 50%, vae_decode 60%, denoise_base 53%, rrdb 60%.
   Anima's regional masks from x_init; the default branch now covers only HiresLatent, which reads both pairs). LOW
   adopted: E32's closing reading covers moss_dit_sample, moss_dit_sample_hires and anima_dit_sample(_hires) -- 0
   "(unread)" R3 reasons on each, and any one names a size a denoise reads that this reading missed.
+  CLOSING READING 12-26 01:5x (30 glucose logs, 12-25 00:00 - 12-26 01:5x): 0 unread reasons on moss_dit_sample_hires
+  (274 plans), anima_dit_sample (32), every MOSS op. The day's unread reasons are all SDXL VAE: vae_decode 6,530
+  ("symbol width (unread) outside its verified range" 5,314, height 1,216), vae_encode 610. READ: not E32's
+  over-keying. The decode's program reads the source latent's own symbols (plan_request.tensor("source", ..., {0, 1}),
+  H and W symbolic), which are width/8 and height/8 exactly; width and height are declared before them, so the range
+  record names them first. Unbinding them would move the same records to the latent's W and H (the same values, the
+  same widening extremes: ~2 ln n records a key in n jobs) -- R3 coverage filling on 474+ keys, P3's subject, not a
+  key defect. Kept as is; P3 reads its rate.
 **DEPLOY 12-24 15:39 local: glucose on e89ef2bd's code (E52 with its two audits, E32's canvas pairs for both
 denoises, E50's include, E48's log string), build id b4eb862d11b72dd9, MainPID 132722, answering 15:39:38. The store
 is cold. (c5f)'s step 2 (6a2a2f0f) waits for its audit before its build: it changes the cursor every served run

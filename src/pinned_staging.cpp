@@ -462,8 +462,29 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                         std::chrono::steady_clock::now() - waiting_since).count());
                 if (dr.transfer_failed.load(std::memory_order_acquire))
                     throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
-                idx = dr.free.front();
-                dr.free.pop_front();
+                // (E66) A free buffer whose last DMA is done first, the oldest only when none is: a buffer goes back
+                // on the list as soon as its DMA is enqueued, on the copying stream -- a lane's, behind every kernel
+                // the lane has queued -- so taking the oldest made any copy on the card wait for another lane's
+                // kernels (a gemma4-vision fill on lane 2 spent 27.3 s of 27.5 in this wait while two
+                // moss_dit_sample_hires stages ran on lanes 0 and 1). A non-blocking query per free buffer, under the
+                // ring's lock (the list's buffers are no copy's while on it).
+                auto pick = dr.free.begin();
+                for (auto it = dr.free.begin(); it != dr.free.end(); ++it) {
+                    Buf& candidate = dr.bufs[*it];
+                    if (candidate.ev_pending) {
+                        const auto ready = cudaEventQuery(candidate.ev);
+                        if (ready == cudaErrorNotReady) {
+                            (void)cudaGetLastError();   // (not an error: cleared, as c10's CUDAEvent::query does)
+                            continue;
+                        }
+                        if (ready != cudaSuccess) throw_staging_cuda_error(device_index, "cudaEventQuery", ready);
+                        candidate.ev_pending = false;
+                    }
+                    pick = it;
+                    break;
+                }
+                idx = *pick;
+                dr.free.erase(pick);
             }
             Buf& b = dr.bufs[idx];
             if (b.ev_pending) {

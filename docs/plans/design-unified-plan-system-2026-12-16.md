@@ -4422,7 +4422,9 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
     explained, a resize) fails the trace: no template, never the nearest formula (E63's rule). Every reachable
     traced storage has a span: an operator's fresh output (explain), a stage input (meta_input's aten::empty /
     empty_strided, explained as that operator's output). The tensor's span (with its equality check) stays only
-    for a storage the trace did not allocate (in-rule allocations, constants, weights). LOWs: the span no longer
+    for a storage the trace did not allocate (one made before it recorded, a weight, a constant; a shape rule's
+    scratch -- allocated in_rule, unlinked -- is no program tensor, so never an output: the final audit's LOW,
+    read in apply_rule, plan_trace.cpp). LOWs: the span no longer
     computed where the allocation's formula answers (output_bytes); explain()'s R2 equality at the traced value
     is LibTorch's own construction -- a fresh output's storage is computeStorageNbytes of its sizes and strides,
     the span formula itself -- so it holds at every binding. NITs (comments) rewritten.

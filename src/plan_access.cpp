@@ -952,7 +952,9 @@ Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published =
         return Dim(nbytes);
     }
     if (a && a->formula != foxburrow::plan::kNoExpr) return Dim::symbolic(a->asked, a->formula);
-    // (a storage the trace did not allocate: the tensor's span, only where it covers the storage)
+    // (a storage the trace did not allocate -- one made before it recorded, a weight or a constant: a shape
+    //  rule's scratch (in_rule) is no program tensor, so never an output -- the tensor's span, only where it
+    //  covers the storage)
     const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
     if (span.traced_value() != nbytes) {
         trace->fail("plan: an output whose storage (" + std::to_string(nbytes) + " bytes) is neither a traced "

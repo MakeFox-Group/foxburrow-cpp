@@ -4358,6 +4358,15 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the unified workspace PyTorch's source gives, now proven on this LibTorch. To prove E40 closed: the next SDXL LoRA
   job's segments with 0 execution overdrafts and [train-pool] unsimulated listing no GEGLU-sized block (and the
   512 B x6 extras read then).
+  READING 19:4x -- THE GEGLU BLOCK PROVEN GONE: LoRA job 35846428 (SDXL rank 16, cuda1, 18:5x-19:01, 15 segments
+  on 00dd2dce): every segment's [train-pool] unsimulated is `512x6` (3,072 B) and nothing else -- the 40 MiB
+  GEGLU-sized block per captured shape is gone. ONE overdraft left: segment #69, 3,072 B across 6 allocations,
+  kind=durable, requested=512 plan_remaining=0 -- exactly the six 512 B blocks. E40 STAYS OPEN for that tail: six
+  512 B allocations of the real graph pool the simulation does not make, every segment (the 12-23 reading saw them
+  too: real 512 B x340 against simulated x334). The self-arming trace skips sizes the simulation also grows
+  (planned growths of 512 B are many), so their makers are not traced yet. NEXT: name them -- the [train-pool]
+  histograms say only the size; the run trace of a traced segment, or a trace that arms 512 B by count (the
+  real pool's 7th..12th growth past the simulation's count), names the allocations.
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
   (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6
@@ -4430,6 +4439,10 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the next Anima training plan (the audit's NIT, PLAUSIBLE): its graph branch zeroes activation_bytes but keeps
   output_bytes (finish_body's stage outputs) -- a training segment hands its result to the host, so it should be
   0; if not, the same pool-held double count, to drop the same way.
+  READING 19:4x (job 35846428, on 00dd2dce): the planned workspace fell from 153,092,096 B to 117,440,512 B (the
+  operators' 35.6 MiB term gone), but the run's workspace peak is still 0 -- 112 MiB is still funded beside a graph
+  plan whose every allocation is the pool's. E61 STAYS OPEN: which term it is (input_copy_bytes, transient_load_bytes
+  or output_bytes in the sum branch) to read from the plan, then the same rule.
   AUDITED in four passes (LOW: the proxy -> the marker; NITs: the marker read in both branches, the store's
   refusal, its message and comment): 0824c9d3, 970ae1aa, 000a3548, 00dd2dce, 1878a0b9. BUILT (00dd2dce; 1878a0b9 a
   comment and an include): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 17:54. To prove:

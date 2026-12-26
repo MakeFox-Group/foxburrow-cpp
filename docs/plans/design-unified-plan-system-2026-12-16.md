@@ -4409,8 +4409,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   fill stream frees the DMA from but not the buffer. FIX (6b6f7eb0): the borrower takes the first free buffer whose
   event is complete (a non-blocking cudaEventQuery under the ring's lock; a not-ready result's last error cleared,
   as c10's CUDAEvent::query does), the oldest only when none is. A buffer held by a stalled lane now costs only
-  copies that find every buffer held. Audit and build running. TO PROVE: loads past 500 MiB under 1 GB/s, and the
-  ring wait (event) of the slow ones, against the 12-25/26 baseline above.
+  copies that find every buffer held. TO PROVE: loads past 500 MiB under 1 GB/s, and the ring wait (event) of the
+  slow ones, against the 12-25/26 baseline above; ready_picks (GET status' staging rows) counts the borrows the
+  scan turned.
+  AUDIT 1 (6b6f7eb0): MEDIUM -- copy_d2h kept the FIFO pop (the same stall for a read-back on a busy card) and the
+  new scan was a sibling of its pop; LOW -- the header's "hand out the OLDEST" comment; LOW -- the NotReady clear
+  could drop an earlier non-sticky error of the thread's; LOW -- an errored event on a later candidate now fails
+  this copy (accepted: a faulted event is a sick card, and FailureGuard quarantines the ring); LOW -- the benefit
+  unobservable; NIT -- the fallback's pending event unsaid. ALL FIXED (1f0b10e9): ONE borrow for both directions,
+  take_free_locked_ (the first completed buffer, else the oldest; ready_picks counted) and settle_borrowed_ (the
+  wait outside the lock, ev_syncs / ev_block_ns, the ns for E53's tally); the last error cleared only when
+  cudaPeekAtLastError reads NotReady; the header reworded. Re-audit and build running.
 - [ ] **E65** (FOUND 12-26 01:3x, a sweep of every op's [plan-offsets-run] since 12-23 for E46's kind) **the second
   pass of a two-pass H3 video leaves its program at sampler step 0, every run.** Of 522 h3_dit_sample runs on 12-25/26,
   127 were a job's SECOND h3_dit_sample (the two-pass refine: H3 runs two-pass above [minimax_h3]

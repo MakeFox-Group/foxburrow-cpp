@@ -771,8 +771,9 @@ public:
     // so a pool that grows thousands of blocks logs only the few asked for. False for a pool the arena does not hold.
     // Each entry is (bytes, to pass): the growths of that size to let pass first -- the caller's count of the
     // plan's growths of it still to come, so the traced growth is the first past the plan's (0: its next growth).
-    // Read as the first extra only while the real growths of that size come in the plan's order; a growth refused
-    // (and retried, or not) counts too.
+    // Read as the first extra only while the real growths of that size come in the plan's order; a growth attempt
+    // the arena refuses gives its count back (Arena::allocate's TracedCountBack), so the count is the pool's
+    // growths.
     bool trace_pool_growth(PoolId id, const std::vector<std::pair<std::size_t, std::size_t>>& sizes);
     // What pool `id`'s trace has not said yet (TracedPoolGrowth, above the class).
     [[nodiscard]] TracedPoolGrowth traced_pool_growth(PoolId id) const;

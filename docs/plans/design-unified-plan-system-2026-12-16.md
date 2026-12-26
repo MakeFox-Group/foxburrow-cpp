@@ -4367,11 +4367,14 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (planned growths of 512 B are many), so their makers are not traced yet. NEXT: name them -- the [train-pool]
   histograms say only the size; the run trace of a traced segment, or a trace that arms 512 B by count (the
   real pool's 7th..12th growth past the simulation's count), names the allocations.
-  WRITTEN 19:1x-19:3x (4473847e, 59db5b1c, then the next commit): the self-arming trace now arms a size the simulation
+  WRITTEN 19:1x-19:5x (4473847e, 59db5b1c, 47c66c5e, 41e418ce, then the audit's fixes): the self-arming trace now
+  arms a size the simulation
   grows too -- TrainRun::unsimulated_pool carries the sizes; at arming (after the first on_card's state and prewarm)
   each is armed with THIS segment's plan's simulated count of it less the blocks of it the pool holds already
   (Arena::trace_pool_growth's (bytes, to pass); PrivatePool::traced_growth size -> growths still to pass); a growth
-  attempt that passes one and then fails is given back (TracedCountBack); arming says planned, held and pass per size
+  attempt that adds no block gives back what it took -- a passed growth, or the trace itself, re-armed so the growth
+  that does happen is traced too (TracedCountBack; cleared once the block is the pool's); arming says planned, held
+  and pass per size, once armed
   (`[train-pool] side=traced-armed`), and names an extra that grew BEFORE arming (held > planned: the traced growth
   may then be a planned one -- a limit no count can lift, said rather than hidden); the segment end's word for an
   armed size whose growth past the plan never came is `traced-not-reached` (was traced-not-grown, and "only sizes

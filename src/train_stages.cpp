@@ -1528,16 +1528,20 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             for (const auto size : sizes) {
                 const auto p = planned[size], h = held[size];
                 traced.emplace_back(size, p > h ? p - h : 0);
-                // (said, so the trace is read right: held past the plan's count means an extra of this size grew
-                //  before the trace could see it -- the state, the dropout, the prewarm -- and the traced growth is
-                //  then the next one, a planned one most likely)
-                spdlog::info("[train-pool] side=traced-armed job={} steps={}..{} bytes={} planned={} held={} pass={}{}",
-                             job.id(), begin, end, size, p, h, p > h ? p - h : 0,
-                             h > p ? " (an extra grew before arming: the traced growth may be a planned one)" : "");
+            }
+            if (!session->trace_pool_growth(traced)) {
+                spdlog::warn("[train-pool] job={} the graph pool's growth could not be traced", job.id());
+            } else {
+                // (said once armed, so the trace is read right: held past the plan's count means an extra of this
+                //  size grew before the trace could see it -- the state, the dropout, the prewarm -- and the traced
+                //  growth is then the next one, a planned one most likely)
+                for (const auto& [size, pass] : traced)
+                    spdlog::info("[train-pool] side=traced-armed job={} steps={}..{} bytes={} planned={} held={} "
+                                 "pass={}{}", job.id(), begin, end, size, planned[size], held[size], pass,
+                                 held[size] > planned[size]
+                                     ? " (an extra grew before arming: the traced growth may be a planned one)" : "");
             }
         }
-        if (!traced.empty() && !session->trace_pool_growth(traced))
-            spdlog::warn("[train-pool] job={} the graph pool's growth could not be traced", job.id());
     } catch (...) {}
     const int checkpointed = train::CheckpointingScope::period();
     // Driver memory for a graph, charged to this stage's execution so the

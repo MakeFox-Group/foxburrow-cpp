@@ -81,7 +81,8 @@ if len(segment) >= RUN_TRACE_MAX_LINES - 3:
 
 ALLOC = re.compile(r'a(\d+)/(\d+)')
 FREE = re.compile(r'f(\d+)')
-# (each allocation's record: asked, real block's carved bytes, real grew -- grew is known once its `g` line is read or not)
+# (each allocation's record: asked, real block's carved bytes, real grew -- grew is known once its `g` line is read
+#  or not)
 allocations = []
 frees = []           # (position among the events, allocation number)
 events = []          # ('a', number) / ('f', number), in order

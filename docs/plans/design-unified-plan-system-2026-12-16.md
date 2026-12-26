@@ -5960,6 +5960,18 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 20:25 local (the window 19:25:37- on 5b73278d, the E40 tail-trace build, 1.0 h, store cold).**
+- GET /api/v1/plan 20:25: settle 5,438 checks, 0 differences, 0 refusals, 0 errors; discards 0 on every op.
+- Log 19:25-20:26: 0 discards, 0 [error]. [plan] outcomes: template+verify 2,636, trace 1,847, template+check
+  1,094, template 1,016, template+run 149. ONE defect: 20:26:24 moss_dit_sample 35849378~1027.0#6 8.1 MiB over
+  (E45's first [plan-growths], read in E45 above; holder naming written, building).
+- Per op over the last hour (R3 traces / full traces / runs): vae_decode 389/713/21,326 (1.8%), vae_encode
+  90/202/6,042, rrdb 69/143/3,025, moss_vae_decode 18/136/7,068, moss_dit_sample 54/95/1,012, ltx_vae_decode
+  8/96/1,884; template shares: tagger 100%, moss_dit_sample 95%, ltx_connect 85%, ltx_text_encode 81%,
+  moss_text_encode 72%, gemma4_vision 71%, anima_vae_decode 64%, vae_encode 61%, vae_decode 60%, moss_init_latent
+  59%; lowest moss_hires_encode 0%, cohort_hires 12%, text_encode 13%, h3_vae_decode 18%.
+- Verdict: 0 discards, clean settle; 1 h store, traces not settled. Items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN;
+  E40 (tail), E45 (holders building), E61 (Anima check), E62 (proof) open.
 **P3 READING 12-25 19:13 local (the window 17:54:11-19:09:43 on 00dd2dce, the E61 build, 1.25 h, store cold; and
 the first 4 minutes of 19:09:43- on the E62 build).**
 - GET /api/v1/plan, the window's last snapshot (19:00:39): settle 4,146 checks, 0 differences, 0 refusals, 0 errors;
@@ -6391,6 +6403,46 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     the ordinal shift stated; NITs: comments) -- all fixed: bdbada81, 69a6d72c, 2cc8bf3e, 62b62f84, 215c0d8a. BUILT
     (2cc8bf3e; later commits comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose
     16:28:07 (pid 3235036); the watch catches [plan-growths].
+  - E45 READING 12-25 20:3x -- THE FIRST [plan-growths] (glucose 5b73278d since 19:25:37; job 35849378, owner
+    35849378~1027.0#6, moss_dit_sample on cuda1 (5080), 20:26:18-20:26:24, 8,496,128 B over across 2 allocations;
+    the first overdraft at 20:26:19 asked 72,581,120 with 64,085,504 of the plan left). Both lines side by side:
+    - plan: `sim=1 allocations=76861 growths=59 pool=587850752`; run: `allocations=71987 growths=60`.
+    - The two sequences are IDENTICAL through ordinal 170 (75776 x2, 1812480 ..., 27217920, 40826880, 55050240,
+      72581120 at 164, 81653760 at 170) and DIFFER FIRST AT 1454: the plan GREW a 72,990,720 block there; the run
+      did not grow (a reuse) -- and the allocation it made at 1454 is the HOLDER of both of the run's extra growths:
+      `1480:64880640<1454` and `2709:72581120<1454`, freed only at 71987 (the stage's end). The plan then grew
+      nothing at 1480 or 2709.
+    - Read: at 1454 the run found a free block that serves 72,990,720 (within 4x: only the 81,653,760 block of 170,
+      or a later larger one) where the plan found none; the run's 1454 then held that block to the end, so 1480 and
+      2709 grew. The plan grew 1454's own 72,990,720 block, which later served 2709, and 1480 found a block free.
+      So one free between 170 and 1454 fell at a different place on the two sides -- the plan's 81.6 MB block was
+      still live (or taken by a smaller ask) at 1454. Which one the lines cannot say: the plan side named no
+      holders.
+    - SECOND QUESTION OPENED: the plan's every-pass record holds 76,861 allocations of the simulation, the run's
+      cursor matched 71,978 (+44 skipped, +9 run-only: [plan-offsets-run] dev=1 at 20:26:24.569, passes=2390). The
+      ordinals agree to 1454, so the first difference stands, but past it the plan's numbering may count a program
+      other than the one the offsets walk. To prove: the record against a perfect walk of the same offsets.
+    FIXED/WRITTEN 12-25 20:4x:
+    - The plan's growths name their holders as the run's census does (964b6885, audit fixes 9ed851ae):
+      replay_pool_growths (plan_template.cpp) replays the record BLOCK BY BLOCK -- PoolSimulation's best fit with
+      each block's taker kept, the census's holder rule (the smallest live block pool_block_serves allows, the
+      earliest taken of equal ones) -- from each allocation's free, which the record now keeps
+      (ReplayAllocation::freed: the record's length at the free; free_order: its place among the frees, so frees
+      between the same two allocations replay in the program's order). [plan-growths] says growths, holders, the
+      holders' frees and the unfreed count in the ONE format [pool-growths] uses (pool_growths_text, shared;
+      PoolGrowth / HolderFree moved from PrivatePool to pool_simulation.hpp). The block replay must grow exactly
+      what PoolSimulation grew (checked against the record's own pool, a difference said as a replay defect); a
+      cursor simulation without capture is said as a cursor defect. A record is made only on the every-pass replay
+      into an empty record (evaluate_core refuses otherwise: the frees name allocations by place, Instance::born ==
+      the record index -- with a record every pass runs and no transition is reused), so plan_eval_bench's settled
+      --diagnose mode goes (the daemon's diagnosis has replayed every pass since 62d662a7).
+    - plan_eval_bench --offsets checks the record against the perfect walk (f7cfe9f9): the record's nonzero
+      allocations of the draft's simulation must equal the walk's `asked`, else RECORD DEFECT.
+    AUDITED: 964b6885 no CRITICAL/HIGH/MEDIUM; LOWs (free order within one place; a non-capturing simulation's
+    false warning; the evaluate doc) and the NIT (a second pass for the pool) all fixed in 9ed851ae; re-audit of
+    f7cfe9f9 + 9ed851ae running. NEXT: build, run the bench check on the copied moss_dit_sample templates
+    (scratchpad e45store, 81 keys, 134 variants, from store 42db82f1), deploy, and read the next [plan-growths]
+    with its holders.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

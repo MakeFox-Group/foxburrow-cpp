@@ -4410,18 +4410,22 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
     same pattern (a formula picked because two traced values agree): plan_trace.cpp:548 attributes a span only to
     an operator's fresh output, which spans its storage by construction (R2 fails otherwise); plan_access.cpp:746
     fails on disagreement; no other site.
-  - RESIDUE CLOSED (the audit's MEDIUM, 11086aa3): a planned allocation (ResourceLiveness::tensor) had only its
-    aligned formula, so a published output of one still took the tensor's span on the traced equality. Its exact
-    bytes -- shape_bytes before the 512 alignment, which it computed already -- are now its span
-    (on_planned_allocate gains it), as explain() gives an operator's output. Every traced storage then has a span
-    (stage inputs too: meta_input makes them with aten::empty / empty_strided, explained as that operator's
-    fresh output), so a published output of a traced storage is said by its own span ALONE, and one without
-    fails the trace (no template, never the nearest formula). The tensor's span (with its equality check) is
-    left only for a storage the trace did not allocate. LOWs: the span no longer computed where the allocation's
-    formula answers (output_bytes); explain()'s R2 equality at the traced value is LibTorch's own construction --
-    a fresh output's storage is computeStorageNbytes of its sizes and strides, the span formula itself -- so it
-    holds at every binding. NIT (header comment) rewritten. First build stopped for this; rebuilt; re-audit
-    running.
+  - THE AUDIT'S MEDIUM (a planned allocation's published output would take the tensor's span on the traced
+    equality) PROVEN UNREACHABLE and the attempted fix withdrawn: 11086aa3 gave planned allocations
+    (ResourceLiveness::tensor) a span, but the re-audit read that no tensor's storage is ever a planned
+    allocation -- traced_allocation_id accepts only a storage whose deleter is the Meta preparation allocator's
+    (lora.cpp), and a ResourceLiveness allocation's link reaches only its own workspaces (note_workspace); a
+    hand-written plan finishes by finish(draft, Dim), never record_outputs. The span was data nothing reads:
+    removed (unused code), the comments say why planned allocations have none (HEAD after 11086aa3).
+    KEPT from 11086aa3: a published output of a traced storage is said by its own span ALONE, and one without
+    (a workspace, a zero -- neither reachable as a stage output -- or a storage whose bytes changed after it was
+    explained, a resize) fails the trace: no template, never the nearest formula (E63's rule). Every reachable
+    traced storage has a span: an operator's fresh output (explain), a stage input (meta_input's aten::empty /
+    empty_strided, explained as that operator's output). The tensor's span (with its equality check) stays only
+    for a storage the trace did not allocate (in-rule allocations, constants, weights). LOWs: the span no longer
+    computed where the allocation's formula answers (output_bytes); explain()'s R2 equality at the traced value
+    is LibTorch's own construction -- a fresh output's storage is computeStorageNbytes of its sizes and strides,
+    the span formula itself -- so it holds at every binding. NITs (comments) rewritten.
   - NEXT: deploy and read the next ltx_vae_decode at an off-grid size (template+verify, 0 discards).
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0

@@ -933,10 +933,10 @@ Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published =
     const auto id = foxburrow::plan::detail::traced_allocation_id(t);
     const auto* a = id ? &trace->allocations().at(*id) : nullptr;
     if (a && published) {
-        // (published: a traced storage is said by its OWN span -- the bytes of the tensor it was made for,
-        //  unaligned: an operator's output's extent (explain), a planned tensor's bytes (on_planned_allocate) --
-        //  never by the published tensor's span because the two are equal at the traced sizes: a choice made on
-        //  traced values with no guard, which holds only where the view covers its storage. E63: ltx_vae_decode's
+        // (published: a traced storage is said by its OWN span -- the bytes of the tensor an operator made it
+        //  for, unaligned (explain): a stage input's too, aten::empty's output (meta_input) -- never by the
+        //  published tensor's span because the two are equal at the traced sizes: a choice made on traced
+        //  values with no guard, which holds only where the view covers its storage. E63: ltx_vae_decode's
         //  crop (crop_frames_in_place) is a view of the whole grid-sized clip; traced on the grid the crop removed
         //  nothing and the view's span equalled the storage, so the template planned the view's bytes, and at
         //  576x504 -- the 512-row grid cut to 504 -- every tail's verification met the storage's 214,106,112
@@ -944,8 +944,8 @@ Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published =
         //  larger storage: glucose 12-18, h3_dit_sample slot 0, a [1,24,72,26,40] float view (7,188,480 bytes)
         //  of a 7,292,160-byte storage.)
         if (a->span != foxburrow::plan::kNoExpr && a->span_bytes == nbytes) return Dim::symbolic(nbytes, a->span);
-        // (a traced storage with no span of its bytes has no formula that says them exactly: no template, never
-        //  the nearest one)
+        // (a traced storage with no span of its bytes -- a workspace, a zero, or one whose bytes changed after it
+        //  was explained (a resize) -- has no formula that says them exactly: no template, never the nearest one)
         trace->fail("plan: a published output's storage (" + std::to_string(nbytes) + " bytes) has no span of its "
                     "own bytes" + (a->span == foxburrow::plan::kNoExpr ? std::string()
                                    : " (its span " + std::to_string(a->span_bytes) + ")"));

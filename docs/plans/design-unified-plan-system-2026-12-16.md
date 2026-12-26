@@ -4492,6 +4492,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   its give. LOWs -- the debug assert gone with the clamp (restored beside the error); the retiring leg did not check
   the return count and bytes (added). NIT -- a skipped leg: moot, the suite fails on any failed check
   (g_failures). FIXED (e6546353). Building; then vmm_check (daemon stopped, owner-authorised) and deploy.
+  BUILT (e6546353): ninja_exit=0, plan_rules_check PASSED 0 failures. TESTED 12-26 01:10 (glucose daemon stopped,
+  owner-authorised): vmm_check SUITE RESULT: PASS on cuda0 and cuda1, the gate and every case; case 22's 23 checks
+  pass on both cards (span = ask; two runs of two granules; the small ask packed into a run's tail, no third run;
+  a run kept while a span lives in it; returns counted; the hole coalesced back; the quarantine leg; the retiring
+  leg). DEPLOYED to glucose 01:10 (pid 185743; carries E45's fix too; store cold). TO PROVE IN PROD: [alloc-outcomes]
+  lent= / lent_carves= / lent_returns= on cuda1 at its budget, lent runs returning to 0 between stages, workspace
+  granule slack (the [execution-fit] second figure) near 2 MiB where the cascade read 235-492, lent_unrecorded 0.
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

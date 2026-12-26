@@ -6152,6 +6152,18 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-26 01:17 local (glucose on e6546353 -- E45's and E64's fixes -- since 01:10:09, 7 min; store COLD
+from the restart; the snapshot logger was stopped by the session's memory reaper at 00:30, so this reading is the log
+and GET /plan alone; the e64_donor testset (8 MOSS jobs) was running).** GET /api/v1/plan: settle_checks 281,
+differences 0, refusals 0, errors 0; offset_checks 287, offset_errors 0; failures 0. Log since 01:10:09: 0 discards,
+0 `[plan]` warning / error lines, 0 [error] lines. Outcomes (7 min, cold): moss_vae_decode 131 (64 no variant yet,
+59 template+verify R3, 6 no variant applies, 2 template), vae_decode 108 (all no variant yet), moss_dit_sample 80 (47
+template+verify R3, 20 no variant yet, 9 no variant applies, 4 template), rrdb 52, vae_encode 38, moss_init_latent
+24, moss_text_encode 22, moss_hires_encode 18, denoise_base 15, denoise_hires 14, moss_dit_sample_hires 4,
+text_encode 2 -- a cold store's first traces, no rate readable yet. Items 3, 4, 5, 8, 9, 11, 12 stay OPEN (each
+deploy empties the store: the readings that close them need hours on one build). P3 OPEN. Since 12-25 23:13: E61,
+E52, E32 closed; E45 b resolved; E37's cause identified as E64's.
+
 **P3 READING 12-25 23:13 local (the window 22:36:01- on 3f135e55, the E63 build, 0.6 h, store cold).**
 - GET /api/v1/plan 23:13: settle 2,219 checks, 0 differences, 0 refusals, 0 errors; discards 0 on every op.
 - Log 22:36-23:13: 0 discards, 0 [error], 0 execution overdrafts. [plan] outcomes: template+verify 701, trace 694,

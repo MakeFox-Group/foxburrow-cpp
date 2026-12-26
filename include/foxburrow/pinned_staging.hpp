@@ -85,6 +85,7 @@ public:
         std::uint64_t fill_transfers = 0;   // (E53) transfers that copied on a fill stream
         std::uint64_t transfers = 0;
         std::uint64_t ev_syncs     = 0;
+        std::uint64_t ready_picks  = 0;   // (E66) borrows that passed a not-ready buffer for a completed one
         std::uint64_t ev_block_ms   = 0;
         std::uint64_t freelist_waits = 0;
         std::uint64_t h2d_cpu_copy_ms = 0;
@@ -117,10 +118,10 @@ private:
         std::mutex                mu;
         std::condition_variable   cv;
         std::vector<Buf>          bufs;
-        // FIFO free list: hand out the OLDEST returned buffer so its in-flight
-        // DMA has had the most time to finish before we reuse (memcpy over) it.
-        // A LIFO/stack would hand back the just-issued buffer and force an
-        // immediate cudaEventSynchronize, serializing memcpy against DMA.
+        // Free list, in return order: a borrower takes the first buffer whose last DMA has completed
+        // (take_free_locked_, E66), else the OLDEST -- its in-flight DMA has had the most time to finish before we
+        // memcpy over it. A LIFO/stack would hand back the just-issued buffer and force an immediate
+        // cudaEventSynchronize, serializing memcpy against DMA.
         std::deque<std::size_t>   free;
         std::atomic<bool>         transfer_failed{false};
         // (E53) the fill streams, by lane stream (under `mu`; never destroyed: the ring lives the process)
@@ -133,6 +134,7 @@ private:
         std::atomic<std::uint64_t> bytes_staged{0};
         std::atomic<std::uint64_t> transfers{0};
         std::atomic<std::uint64_t> ev_syncs{0};     // reuse hit an unfinished DMA
+        std::atomic<std::uint64_t> ready_picks{0};  // (E66) a borrow that passed a not-ready buffer
         std::atomic<std::uint64_t> ev_block_ns{0};   // ns spent in cudaEventSynchronize
         std::atomic<std::uint64_t> freelist_waits{0}; // concurrent borrower contention
         // Sum of caller wall time per wave, not CPU time across copy workers.
@@ -150,6 +152,14 @@ private:
     // sized once at preallocate() and never resized). Returns nullptr if the
     // device has no configured ring; copies then fail explicitly.
     DeviceRing* ring_for(int device_index);
+    // (E66) One borrow for every copy, H2D and D2H. Under `dr.mu`, the free list not empty: the first free buffer
+    // whose last DMA has completed (its event cleared; a non-blocking query), else the oldest, its event still
+    // pending -- a buffer returns to the list when its DMA is ENQUEUED on the copying stream, a lane's behind that
+    // lane's kernels, so taking the oldest made any copy on the card wait for another lane's work.
+    static std::size_t take_free_locked_(DeviceRing& dr, int device_index);
+    // A borrowed buffer whose last DMA may still run, waited out outside the lock and counted (ev_syncs,
+    // ev_block_ns); the ns waited.
+    static std::uint64_t settle_borrowed_(DeviceRing& dr, Buf& buffer, int device_index);
 
     // Sized once by preallocate(); read-only afterward, so reads need no lock.
     std::vector<std::unique_ptr<DeviceRing>> rings_;

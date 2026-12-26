@@ -4084,6 +4084,7 @@ nlohmann::json status_snapshot_json(Dispatcher& dispatcher) {
                     {"fill_transfers", r.fill_transfers},
                     {"gib_staged",     r.bytes_staged / (1024.0 * 1024.0 * 1024.0)},
                     {"ev_syncs",      r.ev_syncs},
+                    {"ready_picks",   r.ready_picks},
                     {"blocked_ms",     r.ev_block_ms},
                     {"freelist_waits", r.freelist_waits},
                     {"h2d_cpu_copy_ms", r.h2d_cpu_copy_ms},

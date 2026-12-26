@@ -98,6 +98,47 @@ void note_staging_cuda_error(int device_index, const char* what, cudaError_t e) 
 
 }  // namespace
 
+std::size_t PinnedStagingRing::take_free_locked_(DeviceRing& dr, int device_index) {
+    // (a gemma4-vision fill on lane 2 waited 27.3 s of its 27.5 s load on the oldest buffer while two
+    //  moss_dit_sample_hires stages ran on lanes 0 and 1: E66. The list's buffers are no copy's while on it, so their
+    //  events are read and cleared under the lock; the caller's guard has made the ring's device current.)
+    auto pick = dr.free.begin();
+    for (auto it = dr.free.begin(); it != dr.free.end(); ++it) {
+        Buf& candidate = dr.bufs[*it];
+        if (candidate.ev_pending) {
+            const auto ready = cudaEventQuery(candidate.ev);
+            if (ready == cudaErrorNotReady) {
+                // (not an error: the runtime's last error cleared only when it is this query's, as c10's
+                //  CUDAEvent::query clears it -- never an earlier error of the thread's)
+                if (cudaPeekAtLastError() == cudaErrorNotReady) (void)cudaGetLastError();
+                continue;
+            }
+            if (ready != cudaSuccess) throw_staging_cuda_error(device_index, "cudaEventQuery", ready);
+            candidate.ev_pending = false;
+        }
+        if (it != dr.free.begin()) dr.ready_picks.fetch_add(1, std::memory_order_relaxed);
+        pick = it;
+        break;
+    }
+    // (none completed: the oldest, its event still pending -- settle_borrowed_ waits it out outside the lock)
+    const auto index = *pick;
+    dr.free.erase(pick);
+    return index;
+}
+
+std::uint64_t PinnedStagingRing::settle_borrowed_(DeviceRing& dr, Buf& buffer, int device_index) {
+    if (!buffer.ev_pending) return 0;
+    const auto started = std::chrono::steady_clock::now();
+    if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
+        throw_staging_cuda_error(device_index, "cudaEventSynchronize", error);
+    dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
+    const auto waited = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+    dr.ev_block_ns.fetch_add(waited, std::memory_order_relaxed);
+    buffer.ev_pending = false;
+    return waited;
+}
+
 // Copies must not depend on the inference library's optional OpenMP build or
 // process-wide intraop pool. Keep a bounded set of NUMA-local workers per card;
 // concurrent uploaders share it without multiplying their CPU parallelism.
@@ -462,43 +503,9 @@ void PinnedStagingRing::copy_h2d(void* dst, const void* src, std::size_t bytes,
                         std::chrono::steady_clock::now() - waiting_since).count());
                 if (dr.transfer_failed.load(std::memory_order_acquire))
                     throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
-                // (E66) A free buffer whose last DMA is done first, the oldest only when none is: a buffer goes back
-                // on the list as soon as its DMA is enqueued, on the copying stream -- a lane's, behind every kernel
-                // the lane has queued -- so taking the oldest made any copy on the card wait for another lane's
-                // kernels (a gemma4-vision fill on lane 2 spent 27.3 s of 27.5 in this wait while two
-                // moss_dit_sample_hires stages ran on lanes 0 and 1). A non-blocking query per free buffer, under the
-                // ring's lock (the list's buffers are no copy's while on it).
-                auto pick = dr.free.begin();
-                for (auto it = dr.free.begin(); it != dr.free.end(); ++it) {
-                    Buf& candidate = dr.bufs[*it];
-                    if (candidate.ev_pending) {
-                        const auto ready = cudaEventQuery(candidate.ev);
-                        if (ready == cudaErrorNotReady) {
-                            (void)cudaGetLastError();   // (not an error: cleared, as c10's CUDAEvent::query does)
-                            continue;
-                        }
-                        if (ready != cudaSuccess) throw_staging_cuda_error(device_index, "cudaEventQuery", ready);
-                        candidate.ev_pending = false;
-                    }
-                    pick = it;
-                    break;
-                }
-                idx = *pick;
-                dr.free.erase(pick);
+                idx = take_free_locked_(dr, device_index);
             }
-            Buf& b = dr.bufs[idx];
-            if (b.ev_pending) {
-                const auto t0 = std::chrono::steady_clock::now();
-                if (auto e = cudaEventSynchronize(b.ev); e != cudaSuccess)
-                    throw_staging_cuda_error(device_index, "cudaEventSynchronize", e);
-                dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
-                const auto waited = static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - t0).count());
-                dr.ev_block_ns.fetch_add(waited, std::memory_order_relaxed);
-                event_wait_ns += waited;
-                b.ev_pending = false;
-            }
+            event_wait_ns += settle_borrowed_(dr, dr.bufs[idx], device_index);
             const auto n = std::min(copy_chunk_bytes_, bytes - off);
             wave.push_back({idx, off, n});
             off += n;
@@ -644,20 +651,10 @@ void PinnedStagingRing::copy_d2h(void* dst, const void* src, std::size_t bytes,
                 });
                 if (dr.transfer_failed.load(std::memory_order_acquire))
                     throw std::runtime_error("pinned_staging: device staging buffers are quarantined");
-                index = dr.free.front();
-                dr.free.pop_front();
+                index = take_free_locked_(dr, device_index);
             }
             Buf& buffer = dr.bufs[index];
-            if (buffer.ev_pending) {
-                const auto started = std::chrono::steady_clock::now();
-                if (auto error = cudaEventSynchronize(buffer.ev); error != cudaSuccess)
-                    throw_staging_cuda_error(device_index, "cudaEventSynchronize", error);
-                dr.ev_syncs.fetch_add(1, std::memory_order_relaxed);
-                dr.ev_block_ns.fetch_add(static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
-                buffer.ev_pending = false;
-            }
+            (void)settle_borrowed_(dr, buffer, device_index);
             const auto count = std::min(copy_chunk_bytes_, bytes - offset);
             dr.chunks.fetch_add(1, std::memory_order_relaxed);
             dr.bytes_staged.fetch_add(count, std::memory_order_relaxed);
@@ -718,6 +715,7 @@ std::vector<PinnedStagingRing::RingStats> PinnedStagingRing::stats() const {
         s.transfers      = dr->transfers.load(std::memory_order_relaxed);
         s.fill_transfers = dr->fill_transfers.load(std::memory_order_relaxed);
         s.ev_syncs      = dr->ev_syncs.load(std::memory_order_relaxed);
+        s.ready_picks   = dr->ready_picks.load(std::memory_order_relaxed);
         s.ev_block_ms    = dr->ev_block_ns.load(std::memory_order_relaxed) / 1000000ull;
         s.freelist_waits = dr->freelist_waits.load(std::memory_order_relaxed);
         s.h2d_cpu_copy_ms = dr->h2d_cpu_copy_ns.load(std::memory_order_relaxed) / 1000000ull;

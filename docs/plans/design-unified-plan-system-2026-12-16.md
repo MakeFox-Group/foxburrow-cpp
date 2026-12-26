@@ -4380,10 +4380,12 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   events under its lock where the region block is made.
   SETTLED 19:1x: (a), adding no wait. The owner's rule forbids waiting after acceptance
   (no-waiting-after-acceptance: alloc-path sleeps are policy violations), and the arena has no blocking drain by
-  design. But the refused allocation IS retried: the shim's EXISTING ladder (FbCudaAllocator::allocate: make_room
-  evicts, settle_pending sweeps retired frees, and for an ask of 256 MiB or more its deadline-bounded settle rung,
-  settle_wait_all -- a rung that predates E62 and is the likely one to make a region; corrected 19:3x, the audit:
-  the first text said the ladder never waits) calls allocate again for the same bytes, and the region's
+  design. But the refused allocation IS retried: the shim's EXISTING ladder (FbCudaAllocator::allocate: it evicts
+  inline -- list_evictable, reclaim_order, take, reap_free_slots -- sweeps retired frees (settle_pending), and for an
+  ask of 256 MiB or more or after an eviction runs its deadline-bounded settle rung (settle_wait_all) and its
+  evict-poll rung (1 ms polls, 2 s at most): rungs that predate E62, the likely ones to make a region; corrected
+  19:3x-19:4x, two audits: the first text said the ladder never waits and named make_room, which it does not
+  call) calls allocate again for the same bytes, and the region's
   `unserved` marker already recognises that retry -- it sent it to the pool. WRITTEN: MakingRefused also marks the
   pending retry as the region's making (StageRegion::unserved_making, its offset, its prepared-ness, whether it
   counted a run-only); the retry branch makes the region again at that offset (making_retry; the cursor already

@@ -3075,8 +3075,9 @@ struct Arena::StageRegion {
     //  end, else RunOnly, E41)
     PoolClass unserved_class = PoolClass::RunOnly;
     // E62: the pending match was the region's own making, refused by the card for the moment (MakingRefused): its
-    // retry -- the caller's reclaim ladder (FbCudaAllocator::allocate: it evicts, sweeps retired frees, and for a
-    // large ask runs its existing deadline-bounded settle rung; the arena itself never waits) -- makes the region at
+    // retry -- the caller's reclaim ladder (FbCudaAllocator::allocate: it evicts inline, sweeps retired frees, and
+    // for an ask of 256 MiB or more or after an eviction runs its existing deadline-bounded settle and evict-poll
+    // rungs; Arena::allocate itself never waits) -- makes the region at
     // that match's offset again instead of taking the pool, and a retry that makes it takes back the refusal's
     // counts (region_refused, its run-only): a correct plan is not revoked for one moment's refusal. Its offset and
     // whether the refusal counted a run-only allocation (a CPU-prepared input's or a program instance's, not a stage
@@ -4330,7 +4331,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 //  this call growing the pool by it, as the first match's call set out to -- the cursor already
                 //  passed the op, so its offset is the one kept. The first match's guards hold unchanged: the plan,
                 //  the offset and the size are the same (past_end), and with no span and no shadow there is no live
-                //  or fenced range and no stream set yet)
+                //  or fenced range and no stream set yet. unserved_making holds only while the span is empty: set
+                //  by MakingRefused on an empty span, cleared here and by any other program allocation)
                 ++r.counts.retries;   // (E38: a retried allocation disturbs the run's verdict, never its proof)
                 r.unserved = 0;
                 r.unserved_making = false;

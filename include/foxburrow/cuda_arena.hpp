@@ -41,7 +41,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <utility>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -50,6 +49,7 @@
 #include <thread>
 #include <deque>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace foxburrow::plan { class PlanVariant; }

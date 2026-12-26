@@ -23,12 +23,12 @@
 #include <thread>
 #include <filesystem>
 #include <map>
-#include <utility>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace foxburrow {

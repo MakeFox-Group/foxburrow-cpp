@@ -4358,6 +4358,26 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   the unified workspace PyTorch's source gives, now proven on this LibTorch. To prove E40 closed: the next SDXL LoRA
   job's segments with 0 execution overdrafts and [train-pool] unsimulated listing no GEGLU-sized block (and the
   512 B x6 extras read then).
+- [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
+  for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
+  (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6
+  run_only_peak_mib=0.2 matched=191 conflicts=0 unplanned=0 held=0 overdrawn=1; [plan-proof] "a served region's run was
+  defective: its variant is revoked (shadow, on the pool figure, for the rest of the build)". [execution-fit]
+  planned workspace 1,459,617,792 B, peak 1,429,422,080: the stage stayed inside its funding. pending_free_peak_mib
+  1,363.2 -- the denoise before it on the same lane had just freed ~1.3 GB, still behind its stream events. READ IN
+  THE CODE: Arena::allocate's region branch makes the region block at the first match; when the card refuses it now
+  (MakingRefused: the allocation is left to the pool, the cursor already past its op, the caller's retry -- its
+  reclaim ladder -- takes the pool, a later first match makes the region) it counts region_refused and run_only, and
+  run_defective counts `served && region_refused` a defect, so the proof revokes the variant. The plan was right
+  (matched 191, conflicts 0, unplanned 0); the card's granules were pending frees for a moment. A revoked variant
+  answers in shadow on its pool figure for the build: correct, but its region serves no more -- one moment's refusal
+  costs every later run of that key its served region. THE FIX TO SETTLE: (a) the region block's allocation takes
+  the reclaim the caller's retry would (wait for the pending frees its claim already funds) before the region is
+  given up, so a funded region is made where the program asks for it; or (b) a capacity refusal of the region block
+  counted a disturbance (E38's word), not a defect of the plan, leaving the variant served. (a) keeps the run exact
+  (no allocation of the program leaves the region); (b) only stops the revocation. To read first: the retry ladder
+  the shim runs (cuda_allocator.cpp, wait_out_capture / the reclaim rungs) and whether the arena may block on pending
+  events under its lock where the region block is made.
 - [ ] **E61** (FOUND 12-25 17:3x, the E40 re-audit; PRE-EXISTING) **a training graph plan still counts the operators'
   library workspace beside its pool in admission.** StageResourcePlan::workspace_bytes() adds
   library_workspace_bytes (the largest operator workspace, MetaOperatorPlanningScope's running max) to every plan

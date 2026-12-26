@@ -479,7 +479,8 @@ int main(int argc, char** argv) {
                             record_made = failed.empty();
                             if (!record_made) {
                                 ++walk_totals.defects;
-                                std::printf("    the record could not be made (%s)  RECORD DEFECT\n", failed.c_str());
+                                std::printf("    variant %zu binding %zu: the record could not be made (%s)  RECORD "
+                                            "DEFECT\n", vi + 1, c + 1, failed.c_str());
                             }
                         }
                         // (E23 step 9: each draft's simulation, and its stage offsets made as a run makes them: the
@@ -585,8 +586,8 @@ int main(int argc, char** argv) {
     }
     if (offsets) {
         // (the cursor walk's tally: a run that walked nothing is said, never read as a pass)
-        std::printf("perfect-run walks %llu (allocations %llu), cursor defects %llu, walks with no allocation %llu, "
-                    "drafts naming no simulation %llu, drafts with no stage offsets %llu\n",
+        std::printf("perfect-run walks %llu (allocations %llu), defects (cursor and record) %llu, walks with no "
+                    "allocation %llu, drafts naming no simulation %llu, drafts with no stage offsets %llu\n",
                     static_cast<unsigned long long>(walk_totals.walks),
                     static_cast<unsigned long long>(walk_totals.asked),
                     static_cast<unsigned long long>(walk_totals.defects),

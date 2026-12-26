@@ -4386,6 +4386,21 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (5b73278d; e4d75a31 comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 19:25.
   The next SDXL LoRA job: `[train-pool] side=traced-armed` per segment, then a `[pool-growth] ... traced=1
   bytes=512` stack and its holder's free -- the six 512 B blocks named.
+- [ ] **E64** (FOUND 12-26 00:3x, E45's cause reading) **a workspace carve the durable band lends holds whole granules
+  per block.** VmmSpace::va_take_locked_'s donor path (vmm_space.cpp 573-607) gives each workspace span that the
+  workspace band cannot place a run of whole 2 MiB granules, align_up(bytes, gran_), so a pool of small blocks
+  carved there holds a granule each: moss_text_encode's 47-block pool on cuda1 at its budget costs up to ~94 MiB of
+  granule slack past its funded asks (the 00:25 cascade, before E45's fix, 235.5 and 492.7 MiB). Granule slack counts
+  in `held` against the card's budget (the refusals' breakdown: granule durable / workspace), so the cost is real
+  capacity on the smallest card at the moment it is fullest. Not a plan defect (E45's fix made the run's reuse
+  independent of it); a placement cost the band design leaves. TO RESEARCH AND DESIGN before the fix: (a) the donor
+  lends a granule run to the workspace band as territory, so later workspace carves pack into it at 512 and the run
+  goes back when it empties (the frontier machinery, extend_band_locked_, moves only at the band's edge today); (b)
+  an execution pool's donor carve sized to the stage's planned workspace still unplaced (one run, sub-allocated by
+  the pool); (c) how other VMM allocators place sub-granule allocations across reserved territory (PyTorch's
+  expandable segments, CUDA's cuMemCreate granularity guidance). Read first: how often the donor path runs on each
+  card (no counter today: one is the first step) and the three constraints the comment at 576 names (execution-kind
+  funding kept unambiguous per granule).
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0
@@ -6524,6 +6539,42 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     the holder reading stands on it.
     DEPLOYED to glucose 21:29:21 (pid 3912074, store build d65ba95f; boot workspace measured 33,554,432 B, 0
     [error]). The watch catches [plan-growths]; the next one names the plan's holders beside the run's.
+  - E45 READING 12-26 00:3x -- THE CAUSE (glucose 3f135e55, store 8b12bbe2; the defect watch's two [plan-growths]
+    of 00:25:03 and 00:25:14). Jobs 35854766 and 35854768, moss_text_encode on cuda1, back to back on a card at its
+    budget (committed 15,080 = budget; the first a cold 3.9 GB weight load, each followed by a 5.2 GB moss_dit
+    eviction): "finished 16,342,528 byte(s) over plan across 65 allocation(s)" and the same shape for the second.
+    [plan-offsets-run] matched 4,894, skipped 0, conflicts 0, unplanned 0, retries 0: the program was the plan's.
+    - The run grew its pool 167 and 326 times; the plan 47; every other moss_text_encode run of the hour 45-49
+      (00:20-00:28, 30 runs). [pool-refusals]: too-large=155 and 314 -- the growths were asks for which a free block
+      existed but past the reuse rule's ratio (pool_block_serves: a block serves an ask of at least a quarter of it).
+    - [plan-growths] against [pool-growths]: equal through ordinal 254; from there the run grows each layer (period
+      304 ordinals) 152,576 B, 212,992 B and 425,984 B blocks with no live holder -- too-large refusals -- while the
+      plan grows three 851,968 B blocks at 2728-2735 that the RUN does not grow (it served those asks from blocks
+      already there).
+    - The card's workspace granule slack ([execution-fit] granule_slack_peak_mib, second figure) read 235.5 and
+      492.7 MiB in those two runs, and 1.7 to 25.5 in every other run of the hour: about one 2 MiB granule for each
+      extra block (120 and 279 extra blocks).
+    - CAUSE (read in the code): VmmSpace::va_take_locked_'s DONOR path. When the workspace band cannot extend, the
+      durable band lends whole granules and the span returned is Span{base, align_up(bytes, 2 MiB)} (vmm_space.cpp
+      573-607; E59's finding for kept frames). The arena filed the pool block at span.bytes, and every reuse
+      decision read it: cached_by_size's key, pool_block_serves, the census, the holder. A 212,992 B ask carved
+      through the donor became a 2 MiB block; freed, it refused every later ask under 512 KiB (too large), so each
+      such ask grew another donor block -- the cascade -- while an 851,968 B ask took one (2 MiB is within four
+      times it), which is why the run did not grow the plan's 851,968 B blocks. The plan's PoolSimulation sizes a
+      block at its 512-aligned ask, so it reused where the run grew. Which path a carve takes depends on where the
+      space finds room, never on the program: no plan can model a reuse that reads it.
+    - THE FIRST READING TOO (12-25 20:26, moss_dit_sample, the run REUSED at 1454 where the plan grew 72,990,720
+      B): a donor block rounded up to whole granules serves an ask a few hundred KiB larger than its carve, which the
+      plan's block of the carved size cannot. Both readings are this mechanism in its two directions.
+    - FIX (006d1246): PoolBlock::carved, the bytes the block was carved for (the ask aligned to 512, never more than
+      the span); the cache's index, the reuse walk's validity test, fitting_block_state_locked_, the census and the
+      holder, the growth diagnostics and the block-size lists compared with the simulated pool read it. Release,
+      poison, quarantine and the region's run-only filing keep the span (the bytes the card holds). The run's reuse
+      is then the simulation's rule on the simulation's sizes, wherever the space found room. Audit running; build
+      running.
+    - NOT FIXED BY IT (E64, opened below): the donor path's physical cost. Each donor block still holds whole
+      granules past its ask (granule slack, counted in `held` against the budget): with the fix a stage's ~47 blocks
+      cost at most ~94 MiB of slack where the cascade cost 492.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

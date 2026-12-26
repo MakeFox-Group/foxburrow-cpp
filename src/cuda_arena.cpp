@@ -4287,30 +4287,29 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (!arrival) ++making->counts.run_only;
         }
     } making_refused{making, making_offset, making_bytes, making_input, making_prepared, making_retry};
-    // (E40: a growth attempt of a traced size that adds no block -- refused, or its pool closed meanwhile -- gives
-    //  back what it took: a passed planned growth, or the trace itself (re-armed at 0, so the growth that does
-    //  happen is traced too; the refused attempt's record stays said). Cleared once the block is the pool's
-    //  (the growth's commit below), so a later failure of that call keeps it. Destroyed under the lock, as above.
-    //  A re-arm in serve()'s unlocked window would be given one too many: arming is once a segment, before its
-    //  growths)
+    // (E40: a growth attempt of a traced size that adds no block to the pool -- refused, its pool closed meanwhile,
+    //  or served by another band -- gives back what it took: a passed planned growth, or the trace itself (re-armed
+    //  at 0, so the growth that does happen is traced too; the attempt's record stays said). `traced_size` is
+    //  cleared the moment the block is the pool's (just before the growth's counting, below), so whatever the call
+    //  does after keeps it. Destroyed under the lock, as above. Two attempts of one size overlapping in serve()'s
+    //  unlocked window, or a re-arm there, can misplace one count: a diagnostic's, arming once a segment)
     PoolId traced_pool{};
     std::size_t traced_size = 0;
-    bool traced_final = false;   // (the attempt took the trace itself, not a passed growth)
+    bool traced_took_trace = false;   // (the attempt took the trace itself, not a passed growth)
     struct TracedCountBack {
         std::map<PoolId, PrivatePool>& pools;
         const PoolId& pool;
         const std::size_t& size;
-        const bool& final;
-        const AllocOut& out;
+        const bool& took_trace;
         ~TracedCountBack() {
-            if (size == 0 || out.fail == VmmSpace::Fail::ok) return;
+            if (size == 0) return;
             const auto p = pools.find(pool);
             if (p == pools.end()) return;
             auto& traced = p->second.traced_growth;
-            if (final) traced.try_emplace(size, 0);
+            if (took_trace) traced.try_emplace(size, 0);
             else if (const auto t = traced.find(size); t != traced.end()) ++t->second;
         }
-    } traced_count_back{private_pools_, traced_pool, traced_size, traced_final, out};
+    } traced_count_back{private_pools_, traced_pool, traced_size, traced_took_trace};
     // (the region branch walked this allocation, on the stage's thread: only such a one may carry the cursor's
     //  pending match line into the run trace; any other leaves it pending for the stage's own allocation)
     bool walked = false;
@@ -4606,8 +4605,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (const auto t = pool.traced_growth.find(align_up(bytes)); t != pool.traced_growth.end()) {
                 traced_pool = pool_id;
                 traced_size = t->first;
-                traced_final = t->second == 0;
-                if (traced_final) {
+                traced_took_trace = t->second == 0;
+                if (traced_took_trace) {
                     pool.traced_growth.erase(t);
                     traced = true;
                 } else {
@@ -4981,7 +4980,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // (E45: a growth, counted once nothing unwinds it -- a refused, abandoned or unwound attempt the shim retries is
     //  none; the region's own fresh block is no growth past the cache. The states were read before serve() dropped
     //  the lock: a block another thread readied meanwhile is still named, a diagnostic's noise.)
-    traced_size = 0;   // (E40: the block is the pool's now: a growth of it happened, whatever this call does next)
+    traced_size = 0;   // (E40: the block is the pool's now -- a growth of it happened -- so nothing is given back)
     if (pool_id != PoolId{} && !making)
         if (const auto pit = private_pools_.find(pool_id); pit != private_pools_.end() &&
             pit->second.generation == pool_generation && pit->second.execution_workspace) {

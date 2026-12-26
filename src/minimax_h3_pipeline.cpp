@@ -1354,7 +1354,8 @@ MinimaxH3Pipeline::sample_pass(const GenerateParams& req, const Geometry& geo,
         const auto upscaler = H3LatentUpscaler::load(h3_dir() / runtime_tuning().h3_upscaler, device_);
         const auto upscaled = upscaler->forward(x_v.to(torch::kFloat32)).to(x_v.scalar_type());
         kept_audio = x_a;
-        const auto noise = transfer_prepared_tensor(refine_inputs->video_noise, device_).to(upscaled.scalar_type());
+        // (an input arriving, as the first pass's noise does and as the plan's meta_input declares it: E65)
+        const auto noise = fb::arriving_input(refine_inputs->video_noise, device_).to(upscaled.scalar_type());
         x_v = noise * sig.front() + upscaled * (1.0 - sig.front());
         spdlog::info("[minimax-h3] second pass: {}x{} -> {}x{} with {}, {} steps from sigma {:.4f}",
                      base_geo.width, base_geo.height, geo.width, geo.height,

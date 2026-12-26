@@ -697,14 +697,23 @@ std::vector<StageResourcePlan> h3_resource_plans(const Stage& stage, const Gpu& 
         }
         const auto states = plan_input(inputs[0], states_sizes, symbols);
         const auto all_condition = plan_input(condition_like, condition_sizes, symbols);
+        // (E65) The second pass's latents are the first pass's outputs: stage inputs, on the card before the stage
+        // starts, as the text states are -- made before the trace, so its program holds no input site the run never
+        // allocates (inside it, after the maps, the cursor passed them as skipped and every later lifetime moved:
+        // skipped 3, conflicts 13 on 126 of 127 second passes). The first pass's are CPU-prepared noise the run
+        // uploads after the maps (fb::arriving_input): made inside the trace, in that order.
+        torch::Tensor video = refining ? plan_input(inputs[2], video_sizes, symbols) : torch::Tensor{};
+        torch::Tensor audio = refining ? plan_input(inputs[3], audio_sizes, symbols) : torch::Tensor{};
 
         MetaAllocationTraceScope trace(512, true);
         torch::Tensor text, kept_audio;
         // (the pass's CPU-prepared maps, arriving first as the run uploads them -- sample_pass's enter_pass: E54)
         pack.mod_tag = fb::meta_input(pass.pack.mod_tag, plan::Shape{pack.total});
         pack.t_class = fb::meta_input(pass.pack.t_class, plan::Shape{pack.total});
-        auto video = plan_input(refining ? inputs[2] : cpu.video_noise, video_sizes, symbols);
-        auto audio = plan_input(refining ? inputs[3] : cpu.audio_noise, audio_sizes, symbols);
+        if (!refining) {
+            video = plan_input(cpu.video_noise, video_sizes, symbols);
+            audio = plan_input(cpu.audio_noise, audio_sizes, symbols);
+        }
         bool veda_planned = false;
         {
             const auto condition = pack.cond_rows > 0

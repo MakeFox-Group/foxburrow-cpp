@@ -463,16 +463,23 @@ int main(int argc, char** argv) {
                                         static_cast<double>(o.pool) / 1048576.0,
                                         static_cast<unsigned long long>(o.checked), o.layout.c_str());
                         // (E45: the diagnostics' record -- the every-pass replay [plan-growths] reads -- made once a
-                        //  binding, for each draft's walk to check: a replay that refuses or throws is said there)
+                        //  binding, for each draft's walk to check; a replay that refuses or throws is one defect,
+                        //  said here, whatever the drafts' walks reach)
                         std::vector<foxburrow::plan::ReplayAllocation> record;
-                        std::string record_failed;
+                        bool record_made = false;
                         if (r == 0) {
+                            std::string failed;
                             try {
                                 const auto replayed = sv.variant->evaluate(bindings, cuda, &record, nullptr,
                                                                            /*settle=*/false);
-                                if (!replayed.applies) record_failed = "it does not apply: " + replayed.reason;
+                                if (!replayed.applies) failed = "it does not apply: " + replayed.reason;
                             } catch (const std::exception& e) {
-                                record_failed = std::string("it threw: ") + e.what();
+                                failed = std::string("it threw: ") + e.what();
+                            }
+                            record_made = failed.empty();
+                            if (!record_made) {
+                                ++walk_totals.defects;
+                                std::printf("    the record could not be made (%s)  RECORD DEFECT\n", failed.c_str());
                             }
                         }
                         // (E23 step 9: each draft's simulation, and its stage offsets made as a run makes them: the
@@ -519,16 +526,14 @@ int main(int argc, char** argv) {
                             ++walk_totals.walks;
                             walk_totals.asked += w.asked;
                             // (the record holds exactly the allocations a perfect run walks, or [plan-growths]'
-                            //  ordinals are not the run's; one defect a walk, whichever side found it)
+                            //  ordinals are not the run's; one defect a walk, whichever side found it -- a record
+                            //  that could not be made was counted once, where it was made)
                             const auto recorded = static_cast<std::uint64_t>(
                                 std::count_if(record.begin(), record.end(),
                                               [&](const auto& a) { return a.sim == *sim && a.bytes != 0; }));
-                            const bool record_defect = !record_failed.empty() || recorded != w.asked;
+                            const bool record_defect = record_made && recorded != w.asked;
                             if (w.defect() || record_defect) ++walk_totals.defects;
-                            if (!record_failed.empty())
-                                std::printf("    draft %zu sim %u: the record could not be made (%s)  RECORD DEFECT\n",
-                                            d, *sim, record_failed.c_str());
-                            else if (recorded != w.asked)
+                            if (record_defect)
                                 std::printf("    draft %zu sim %u: the record holds %llu allocations, the walk %llu  "
                                             "RECORD DEFECT\n", d, *sim, static_cast<unsigned long long>(recorded),
                                             static_cast<unsigned long long>(w.asked));

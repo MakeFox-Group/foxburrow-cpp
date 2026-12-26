@@ -4575,7 +4575,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
         // (one attempt per traced size, under the arena's lock, once its planned growths have passed: erased now,
         //  so a record that cannot be made is lost, and the segment's end names the traced sizes never said --
-        //  Arena::traced_pool_growth. Reached by growths only: a reuse returned above)
+        //  Arena::traced_pool_growth. Reached by every attempt to grow -- a reuse returned above; a region's
+        //  making too, which a graph pool never has)
         bool traced = false;
         if (!pool.traced_growth.empty())
             if (const auto t = pool.traced_growth.find(align_up(bytes)); t != pool.traced_growth.end()) {

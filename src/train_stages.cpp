@@ -704,9 +704,10 @@ void write_preview(const TrainJob& job, const std::string& tag, int sample, int 
 // plan-graph (the replay's free slots, [training] pool_trace), stage or
 // stage-graph (the segment's real pool at its end), simulated (the plan's
 // whole simulated pool, StageResourcePlan::simulated_pool), unsimulated (the
-// real pool's blocks the simulation did not grow, E40), traced-not-grown (the
-// sizes an earlier segment found unsimulated that this one's pool never grew:
-// the trace armed for them said nothing), traced-holder-live (the bytes of the
+// real pool's blocks past the simulation's count of their size, E40),
+// traced-not-reached (the sizes an earlier segment found unsimulated whose
+// growth past this segment's plan never came: the trace armed for them said
+// nothing), traced-holder-live (the bytes of the
 // traced growths' holders still live at this read: freed after it -- by the
 // commit, the epoch's save, or (typically) the segment's teardown in
 // leave_card -- their [pool-growth-holder] line carries that free's stack).
@@ -1509,12 +1510,25 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     // E40: the sizes an earlier segment of this run found unsimulated, traced where this one grows them (the pool
     // exists now; a diagnostic that cannot be armed is said, never the segment's failure).
     if (session) try {
-        std::vector<std::pair<std::size_t, std::size_t>> traced;
+        std::vector<std::size_t> sizes;
         {
             // (consumed: a segment that unwinds before its end leaves no word armed for the next)
             std::lock_guard lock(run->mu);
-            traced = std::move(run->unsimulated_pool);
+            sizes = std::move(run->unsimulated_pool);
             run->unsimulated_pool.clear();
+        }
+        // (each size armed past THIS segment's plan's count of it, less the blocks of it the pool holds already --
+        //  the session's workspace, the state and the prewarm grew before this point, and the plan counts them)
+        std::vector<std::pair<std::size_t, std::size_t>> traced;
+        if (!sizes.empty()) {
+            std::map<std::size_t, std::size_t> planned, held;
+            if (const auto plan = StageResourcePlanScope::current())
+                for (const auto size : plan->simulated_pool) ++planned[size];
+            for (const auto size : session->pool_block_sizes()) ++held[size];
+            for (const auto size : sizes) {
+                const auto p = planned[size], h = held[size];
+                traced.emplace_back(size, p > h ? p - h : 0);
+            }
         }
         if (!traced.empty() && !session->trace_pool_growth(traced))
             spdlog::warn("[train-pool] job={} the graph pool's growth could not be traced", job.id());
@@ -1771,7 +1785,8 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
         // (and the traced growths' holders still live at this read: no [pool-growth-holder] line has said them)
         if (session) try {
             const auto traced = session->traced_pool_growth();
-            if (!traced.unsaid.empty()) log_pool_histogram("traced-not-grown", job.id(), begin, end, traced.unsaid);
+            if (!traced.unsaid.empty())
+                log_pool_histogram("traced-not-reached", job.id(), begin, end, traced.unsaid);
             if (!traced.holders_live.empty())
                 log_pool_histogram("traced-holder-live", job.id(), begin, end, traced.holders_live);
         } catch (...) {
@@ -1800,15 +1815,12 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             log_pool_histogram("unsimulated", job.id(), begin, end, missed);
         }
         if (session && plan && !missed.empty()) {
-            // (for the next segment's graph pool to trace: each size once, past the simulation's own count of it --
-            //  a size it never grew traced at its first growth; one it grew too (the 512 B extras, 12-23..12-25)
-            //  at the first growth past its count, the first extra while the run grows that size in the plan's order)
-            std::map<std::size_t, std::size_t> planned;
-            for (const auto size : plan->simulated_pool) ++planned[size];
-            std::map<std::size_t, std::size_t> arm;
-            for (const auto size : missed) arm.emplace(size, planned.contains(size) ? planned.at(size) : 0);
+            // (for the next segment's graph pool to trace: each size once, armed there past its own plan's count --
+            //  a size the simulation never grew at its first growth; one it grew too (the 512 B extras,
+            //  12-23..12-25) at the first growth past the plan's, the first extra while the run grows it in order)
+            const std::set<std::size_t> each(missed.begin(), missed.end());
             std::lock_guard lock(run->mu);
-            run->unsimulated_pool.assign(arm.begin(), arm.end());
+            run->unsimulated_pool.assign(each.begin(), each.end());
         }
     } catch (...) {
         // (said, so a comparison that could not be made is not read as one that found nothing)

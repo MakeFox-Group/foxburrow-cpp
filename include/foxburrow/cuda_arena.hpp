@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -768,10 +769,10 @@ public:
     // Diagnostic (E40): the next growth of a block of each of `sizes` (aligned as the pool carves them) in pool
     // `id` is logged with its stack and the pool's blocks that could have served it, once per size -- exact sizes,
     // so a pool that grows thousands of blocks logs only the few asked for. False for a pool the arena does not hold.
-    // Each entry is (bytes, planned): the growths of that size to let pass first -- the plan's simulation's own
-    // count of it, so the traced growth is the first past the plan's (0: a size the simulation never grew, its first
-    // growth). Read as the first extra only while the real growths of that size come in the plan's order; a
-    // growth retried after a refusal counts again.
+    // Each entry is (bytes, to pass): the growths of that size to let pass first -- the caller's count of the
+    // plan's growths of it still to come, so the traced growth is the first past the plan's (0: its next growth).
+    // Read as the first extra only while the real growths of that size come in the plan's order; a growth refused
+    // (and retried, or not) counts too.
     bool trace_pool_growth(PoolId id, const std::vector<std::pair<std::size_t, std::size_t>>& sizes);
     // What pool `id`'s trace has not said yet (TracedPoolGrowth, above the class).
     [[nodiscard]] TracedPoolGrowth traced_pool_growth(PoolId id) const;
@@ -1817,9 +1818,9 @@ private:
         // stream. Unlike a graph pool, its dead blocks can retire while a
         // published output still owns another block from the same pool.
         bool execution_workspace = false;
-        // E40: block sizes (aligned) whose next growth in this pool is logged with its stack, each once
-        // (trace_pool_growth): a block a plan's simulation did not grow, named where the run asks for it.
-        // (size -> the growths of it still to pass before the traced one, E40's count arming)
+        // E40: block sizes (aligned) whose growth past a count is logged with its stack, each once
+        // (trace_pool_growth): size -> the growths of it still to pass -- a block the plan's simulation did not
+        // grow, or grew fewer of, named where the run asks for it.
         std::map<std::size_t, std::size_t> traced_growth;
         // (E45: the execution pool's growths, and those past a block that holds the request, by the states of those
         //  blocks -- a growth counted once per state among them -- with their bytes; the growths with no such

@@ -6443,6 +6443,23 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
     f7cfe9f9 + 9ed851ae running. NEXT: build, run the bench check on the copied moss_dit_sample templates
     (scratchpad e45store, 81 keys, 134 variants, from store 42db82f1), deploy, and read the next [plan-growths]
     with its holders.
+    RE-AUDITED twice more: the bench's record made once a binding, a record that refuses or throws said and counted
+    once where it is made, one defect a walk (e9f123dc, 2aaba53b, c92c13c1); the last pass found nothing above NIT,
+    both NITs fixed. BUILT (e9f123dc; the later commits bench-only, rebuilt): ninja_exit=0, plan_rules_check PASSED
+    0 failures.
+    PROVEN 12-25 21:2x, the record is the program: plan_eval_bench --offsets on the 81 copied moss_dit_sample keys
+    -- 317 perfect-run walks (24,321,280 allocations), 0 record defects, 0 cursor defects: at every verified
+    binding the every-pass record holds exactly the allocations a perfect run walks (81,527 at the largest). So
+    [plan-growths]' numbering is the plan's program, and the 76,861 against the run's 71,987 is the RUN making
+    4,874 fewer allocations than its plan at its own bindings: the cursor counted `skipped=44` planned instances
+    (StageCursor::planned_from: a loop the run did not make, or the rest of a body it left, counted by its
+    instances at that level, not by every allocation inside it), and no fbcache skip was logged for the job
+    (`[moss] fbcache:` absent 20:26:18-25). Which planned loop the run left -- the sampler's uncond branch
+    (`guides(index)`, the uncond_skip blocks run_blocks(branch_at, ...)) or another -- is OPEN (E45 b); it does not
+    move the first difference (ordinal 1454 lies inside the first sampler step, before any branch can differ), so
+    the holder reading stands on it.
+    DEPLOYED to glucose 21:29:21 (pid 3912074, store build d65ba95f; boot workspace measured 33,554,432 B, 0
+    [error]). The watch catches [plan-growths]; the next one names the plan's holders beside the run's.
 **P3 READING 12-24 23:13 local (glucose on 65a66c08, build 7bc26e85, since 22:39 -- 0.5 h, store cold).** GET
 /api/v1/plan: settle_checks 1,215, differences 0, refusals 0, errors 0; offset_checks 1,225, offset_errors 0;
 failures 0; run_verify 6 answers, 0 misses. Log since 22:39: 0 discards, 0 undeclared, 0 overdrawn, 0 execution

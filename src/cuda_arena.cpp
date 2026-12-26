@@ -4288,8 +4288,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         }
     } making_refused{making, making_offset, making_bytes, making_input, making_prepared, making_retry};
     // (E40: a growth attempt of a traced size that adds no block to the pool -- refused, its pool closed meanwhile,
-    //  or served by another band -- gives back what it took: a passed planned growth, or the trace itself (re-armed
-    //  at 0, so the growth that does happen is traced too; the attempt's record stays said). `traced_size` is
+    //  served from a ring entry or a slot, or its region's first sub-span unrecorded -- gives back what it took: a
+    //  passed planned growth, or the trace itself (re-armed at 0, so the growth that does happen is traced too; the
+    //  attempt's record stays said). `traced_size` is
     //  cleared the moment the block is the pool's (just before the growth's counting, below), so whatever the call
     //  does after keeps it. Destroyed under the lock, as above. Two attempts of one size overlapping in serve()'s
     //  unlocked window, or a re-arm there, can misplace one count: a diagnostic's, arming once a segment)
@@ -4303,11 +4304,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         const bool& took_trace;
         ~TracedCountBack() {
             if (size == 0) return;
-            const auto p = pools.find(pool);
-            if (p == pools.end()) return;
-            auto& traced = p->second.traced_growth;
-            if (took_trace) traced.try_emplace(size, 0);
-            else if (const auto t = traced.find(size); t != traced.end()) ++t->second;
+            try {   // (a re-arm that cannot be made is a diagnostic's loss, never the allocation's)
+                const auto p = pools.find(pool);
+                if (p == pools.end()) return;
+                auto& traced = p->second.traced_growth;
+                if (took_trace) traced.try_emplace(size, 0);
+                else if (const auto t = traced.find(size); t != traced.end()) ++t->second;
+            } catch (...) {}
         }
     } traced_count_back{private_pools_, traced_pool, traced_size, traced_took_trace};
     // (the region branch walked this allocation, on the stage's thread: only such a one may carry the cursor's
@@ -4980,7 +4983,10 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     // (E45: a growth, counted once nothing unwinds it -- a refused, abandoned or unwound attempt the shim retries is
     //  none; the region's own fresh block is no growth past the cache. The states were read before serve() dropped
     //  the lock: a block another thread readied meanwhile is still named, a diagnostic's noise.)
-    traced_size = 0;   // (E40: the block is the pool's now -- a growth of it happened -- so nothing is given back)
+    // (E40: the block is the pool's now -- a growth of it happened -- so nothing is given back; kept for a region
+    //  whose first sub-span then fails, which releases the block: given back there)
+    const auto traced_committed = traced_size;
+    traced_size = 0;
     if (pool_id != PoolId{} && !making)
         if (const auto pit = private_pools_.find(pool_id); pit != private_pools_.end() &&
             pit->second.generation == pool_generation && pit->second.execution_workspace) {
@@ -5059,6 +5065,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             out.fail = VmmSpace::Fail::poisoned;
             out.span.reset();
             out.error = std::current_exception();
+            traced_size = traced_committed;   // (E40: no block of this growth stays the pool's)
         }
     }
     return out;

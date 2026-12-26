@@ -6274,6 +6274,16 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-26 05:13 local (the held boot on efdf68ab since 02:05:29, 3.1 h, cold at its start).** GET /plan:
+settle_checks 1,420, differences 0, refusals 0, errors 0; offset_checks 1,449, errors 0; failures 0; run_verify 69
+answers, 40 verified, 0 misses. Log: 0 discards, 0 `[plan]` warning / error lines. Full traces of plans by hour
+(02h from 02:05; 05h to 05:13): vae_decode 165/197, 227/703, 181/355, 20/62; vae_encode 42/42, 58/198, 0/21, 18/44;
+rrdb 60/60, 52/156, 0/24; moss_dit_sample 32/119, 14/94, 7/24; moss_vae_decode 46/100, 29/97, 10/26; ltx_vae_decode
+16/16, 8/16, 40/96; denoise_base 10/16, 26/55, 10/17; moss_text_encode 8/26, 6/31, 4/10; text_encode 6/6, 22/22, 8/9;
+ltx_text_encode 2/4, 0/3, 0/40. The MOSS ops and rrdb fall hour on hour; sdxl vae_decode / vae_encode and
+ltx_vae_decode still trace with each new size (their keys still filling on a cold store, the 12-25 pattern); night
+traffic is too thin to read a settled rate. Items 3, 4, 5, 8, 9, 11, 12 stay OPEN; the hold continues.
+
 **READING 12-26 04:49 local (the held boot, 2.7 h, 742 stages).** 0 [error], 0 discards, 0 overdrafts, 0 [plan-growths], 0
 conflicts on any op; settle_checks 1,410, differences 0, refusals 0, errors 0. E64 PROVEN: cuda0 made 54 lent carves
 (03:5x-04:4x, the band crossing under the H3 and LTX traffic) and returned all 54 -- lent 0 at every reading,

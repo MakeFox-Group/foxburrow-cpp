@@ -4397,6 +4397,23 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (5b73278d; e4d75a31 comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 19:25.
   The next SDXL LoRA job: `[train-pool] side=traced-armed` per segment, then a `[pool-growth] ... traced=1
   bytes=512` stack and its holder's free -- the six 512 B blocks named.
+- [ ] **E65** (FOUND 12-26 01:3x, a sweep of every op's [plan-offsets-run] since 12-23 for E46's kind) **the second
+  pass of a two-pass H3 video leaves its program at sampler step 0, every run.** Of 522 h3_dit_sample runs on 12-25/26,
+  127 were a job's SECOND h3_dit_sample (the two-pass refine: H3 runs two-pass above [minimax_h3]
+  two_pass_above_pixels) and 126 of those read skipped=3 conflicts=13 (one 7); every one-pass run and every first pass
+  0. It follows the RUN, not the plan: it happens after a fresh full trace (outcome=trace) as after a template
+  answer, at every size. The first conflict, every run: "site 5449 aten::add ... meets site 1050 aten::empty_strided
+  ..., placed ~8,053-14,143 before at pass -1 body 0 op 2214; at sampler_steps 0/8" -- a latent-sized instance made in
+  the second pass's prologue (14,548,992 B at 1024x1024 short clips, 28,311,552 with more frames: it scales with
+  the job) is still live at step 0 where the plan has freed it. Shadow runs (served=0), never overdrawn: no failure,
+  but the program the plan proves is not the one the run walks, so the pass's region can never serve (a proof needs
+  conflicts 0) and a served answer would place onto a live tensor. READ IN THE CODE (minimax_h3_pipeline.cpp
+  1345-1360, the second pass's prologue): the upscaler's forward, x_v.to(f32) and .to(bf16), the transferred
+  refine noise and its .to(), the mix x_v = noise*s + upscaled*(1-s), `upscaled` and `noise` freed at the block's
+  end in the plan. Which of them the run keeps past the block (a cache, a transfer's device copy, a holder) is what
+  the run trace names. REPRO RUNNING 01:4x: one boot with plan_trace_dir=/dev/shm/fb_trace_e65 and one pinned
+  two-pass job (tools/testset/e65_h3_two_pass.ini: 1024x1024x25, minimax_h3_fl2va_pruned_w4a8_mixed), the config
+  restored after it.
 - [ ] **E64** (FOUND 12-26 00:3x, E45's cause reading) **a workspace carve the durable band lends holds whole granules
   per block.** VmmSpace::va_take_locked_'s donor path (vmm_space.cpp 573-607) gives each workspace span that the
   workspace band cannot place a run of whole 2 MiB granules, align_up(bytes, gran_), so a pool of small blocks

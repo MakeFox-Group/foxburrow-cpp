@@ -6,6 +6,7 @@
 // methods that run identically on a card and on the Meta device, and resource
 // plans that are an exact Meta replay of those methods.
 
+#include "foxburrow/vmm_space.hpp"   // ExecutionScope: the fbcache lines name their stage
 #include "foxburrow/failure.hpp"
 #include "foxburrow/pixel_encoding.hpp"
 #include "foxburrow/ascii_case.hpp"
@@ -2156,8 +2157,12 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     fbc.max_consec_skips = settings.fbcache_max_consec_skips;
     fbc.taylor_order = settings.fbcache_taylor_order;
     fbc.total_steps = static_cast<int>(sig.size()) - 1;
+    // (the stage's owner on both lines: a run's skipped forwards are allocations its plan holds and it does not make
+    //  -- the cursor's `skipped`, E45 b -- so a reading must find the line by its stage)
+    const auto& execution_owner = fb::ExecutionScope::current();
+    const std::string fbcache_owner = execution_owner ? *execution_owner : std::string("-");
     if (fbcache_wanted && !fbc.active && !meta)
-        spdlog::info("[moss] fbcache not used: sampler '{}'{}{}{}", to_string(sampler),
+        spdlog::info("[moss] fbcache not used: owner={} sampler '{}'{}{}{}", fbcache_owner, to_string(sampler),
                      prepared.composable ? ", composed prompts" : "", scheduled ? ", scheduled prompts" : "",
                      !skips_first_block ? "" : references.empty() ? ", [moss] uncond_skip_layers holds block 0"
                                                                     : ", [moss] edit_uncond_skip_layers holds block 0");
@@ -2220,8 +2225,9 @@ torch::Tensor MossPipeline::run_sampler(const GenerateParams& req, const torch::
     else
         out = sample(sampler, x, sigmas, denoise, &generator, noise_scale, noise_scale);
     if (fbc.active && !meta)
-        spdlog::info("[moss] fbcache: {} of {} forwards skipped the stack (thr={:.3f} warmup={} maxskip={} taylor={})",
-                     fbc.skipped, forwards, fbc.threshold, fbc.warmup_steps,
+        spdlog::info("[moss] fbcache: owner={} {} of {} forwards skipped the stack (thr={:.3f} warmup={} maxskip={} "
+                     "taylor={})",
+                     fbcache_owner, fbc.skipped, forwards, fbc.threshold, fbc.warmup_steps,
                      fbc.max_consec_skips, fbc.taylor_order);
     release_dit();
     return out;

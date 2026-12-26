@@ -212,15 +212,17 @@ struct ReplayAllocation {
     std::size_t pool_after = 0;
     std::uint32_t sim = 0;
     // (where it was freed: the record's length at its free, so the free fell before that record's allocation;
-    //  kNotFreed: alive at the replay's end)
-    std::size_t freed = kNotFreed;
+    //  kNotFreed: alive at the replay's end -- and `free_order`, its place among the replay's frees, which orders
+    //  the frees that fall between the same two allocations as the program made them)
+    std::size_t freed = kNotFreed, free_order = 0;
 };
 // A record's pool `sim` replayed block by block (E45): the reuse rule PoolSimulation charges by, with each block's
 // taker kept, so each growth names its holder as the run's census does ([pool-growths]) -- the plan's growths set
-// beside the run's name the allocation whose free the two sides placed differently. `pool` is the bytes grown: a
-// replay of a capturing simulation's record grows exactly what PoolSimulation grew.
+// beside the run's name the allocation whose free the two sides placed differently. `pool` is the bytes grown,
+// `simulated` the record's own pool (PoolSimulation's, the largest pool_after): a capturing simulation's replay
+// grows exactly what PoolSimulation grew -- one that does not names holders that are not the plan's.
 struct PoolGrowthReplay {
-    std::size_t allocations = 0, pool = 0;
+    std::size_t allocations = 0, pool = 0, simulated = 0;
     std::vector<PoolGrowth> growths;
     std::vector<HolderFree> holder_freed;
 };
@@ -258,7 +260,9 @@ public:
     // Evaluates for `bindings` (one value per symbol, in declaration order). `cuda_index` prepares the
     // operators. An evaluation that finds this variant does not apply (a guard, a loop count outside its
     // bodies) returns a result with `applies` false and the reason.
-    // `record`, when given, receives every allocation the replay makes (ReplayAllocation).
+    // `record`, when given, receives every allocation the replay makes (ReplayAllocation), each with its free: only
+    // on the every-pass replay (settle false) into an empty record -- its frees name allocations by their place --
+    // else std::logic_error.
     // `settle` false: every loop pass is replayed, none skipped by the settle extrapolation (Replay::skip): the
     // answer the skipping one must equal (the settle check, E19: PlanCache asks it of a fresh answer that skipped).
     // `coverage_only`: stops before any operator is prepared: `applies` (its guards and loop counts hold) and

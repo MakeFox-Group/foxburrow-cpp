@@ -128,12 +128,16 @@ PoolGrowthReplay replay_pool_growths(const std::vector<ReplayAllocation>& record
     std::vector<std::pair<std::size_t, std::size_t>> frees;   // (the record's length at the free, the allocation)
     for (std::size_t i = 0; i < record.size(); ++i) {
         const auto& a = record[i];
+        if (a.sim == sim) out.simulated = std::max(out.simulated, a.pool_after);
         if (a.sim != sim || a.bytes == 0 || a.freed == ReplayAllocation::kNotFreed) continue;
         if (a.freed <= i || a.freed > record.size())
             throw std::logic_error("plan: a recorded free outside its allocation's life");
         frees.emplace_back(a.freed, i);
     }
-    std::stable_sort(frees.begin(), frees.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    // (by place, then as the program freed them: the holders' frees said in the run's order)
+    std::sort(frees.begin(), frees.end(), [&](const auto& x, const auto& y) {
+        return x.first != y.first ? x.first < y.first : record[x.second].free_order < record[y.second].free_order;
+    });
     auto next = frees.begin();
     const auto free_before = [&](std::size_t position) {
         for (; next != frees.end() && next->first <= position; ++next) {
@@ -1587,6 +1591,7 @@ private:
     LevelPasses cur_;   // the open frames' passes (an allocation's key)
     boost::unordered_flat_map<InstanceKey, Instance, InstanceKeyHash> live_;
     std::uint64_t born_ = 0;
+    std::size_t frees_recorded_ = 0;   // (the record's frees counted: ReplayAllocation::free_order)
     // the open passes being recorded, outermost first: the first open_recs_ (the rest kept for their storage,
     // as each (node, body)'s transition is overwritten in place: a pass's recording allocates nothing new once
     // the replay has warmed)
@@ -1727,6 +1732,7 @@ private:
         if (inst.born >= record_->size() || (*record_)[inst.born].site != inst.site)
             throw std::logic_error("plan: a recorded free names no recorded allocation");
         (*record_)[inst.born].freed = record_->size();
+        (*record_)[inst.born].free_order = frees_recorded_++;
     }
 
     void release_offset(const Instance& inst) {

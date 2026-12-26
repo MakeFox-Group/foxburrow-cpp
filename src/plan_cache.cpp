@@ -1410,12 +1410,17 @@ void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexc
                          result.reason);
             return;
         }
+        // (a cursor's simulation is its draft's capturing one -- offsets_for refuses any other -- so a pool that
+        //  never grows is a defect said, not a line of growths a pool without capture does not make)
+        const auto& sims = variant->program().sims;
+        if (replay.sim >= sims.size() || !sims[replay.sim].capture) {
+            spdlog::warn("[plan-growths] owner={}: simulation {} keeps no pool (a cursor defect)", owner, replay.sim);
+            return;
+        }
         // (the growths block by block, holders named as the run's census names them; the block replay must grow
         //  what PoolSimulation grew -- the plan's own pool -- or its holders are not the plan's, and that is said)
         const auto blocks = replay_pool_growths(record, replay.sim);
-        std::size_t pool = 0;
-        for (const auto& a : record)
-            if (a.sim == replay.sim) pool = std::max(pool, a.pool_after);
+        const auto pool = blocks.simulated;
         if (blocks.pool != pool)
             spdlog::warn("[plan-growths] owner={}: the block replay grew {} bytes where the plan's pool simulation "
                          "grew {}: its holders below are not the plan's (a replay defect)", owner, blocks.pool, pool);

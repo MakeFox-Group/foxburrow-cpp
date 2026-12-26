@@ -206,11 +206,25 @@ struct StageOffsets;   // (plan_offsets.hpp)
 // aligned bytes, its simulation's pool after it, and that simulation (a variant simulates each TraceBody apart:
 // a growth is an allocation after which ITS simulation's pool rose -- say_plan_growths, E45).
 struct ReplayAllocation {
+    static constexpr std::size_t kNotFreed = std::numeric_limits<std::size_t>::max();
     std::uint32_t site = 0;
     std::size_t bytes = 0;
     std::size_t pool_after = 0;
     std::uint32_t sim = 0;
+    // (where it was freed: the record's length at its free, so the free fell before that record's allocation;
+    //  kNotFreed: alive at the replay's end)
+    std::size_t freed = kNotFreed;
 };
+// A record's pool `sim` replayed block by block (E45): the reuse rule PoolSimulation charges by, with each block's
+// taker kept, so each growth names its holder as the run's census does ([pool-growths]) -- the plan's growths set
+// beside the run's name the allocation whose free the two sides placed differently. `pool` is the bytes grown: a
+// replay of a capturing simulation's record grows exactly what PoolSimulation grew.
+struct PoolGrowthReplay {
+    std::size_t allocations = 0, pool = 0;
+    std::vector<PoolGrowth> growths;
+    std::vector<HolderFree> holder_freed;
+};
+PoolGrowthReplay replay_pool_growths(const std::vector<ReplayAllocation>& record, std::uint32_t sim);
 // Where two replays of one key part (diagnose_replays): the first allocation whose bytes differ and the first
 // after which their pools differ, said with each side's maker. Empty when they agree.
 std::string diagnose_replays(const PlanVariant& a, const std::vector<ReplayAllocation>& a_record,

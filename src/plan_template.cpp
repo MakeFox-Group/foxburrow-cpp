@@ -95,6 +95,93 @@ void PoolSimulation::release_owned(std::size_t charged) noexcept {
     ++free_count_;
 }
 
+std::string pool_growths_text(const std::vector<PoolGrowth>& growths, const std::vector<HolderFree>& freed) {
+    std::string at;
+    std::set<std::size_t> holders, said;
+    for (const auto& g : growths) {
+        at += fmt::format(" {}:{}", g.ordinal, g.asked);
+        if (g.holder != 0) {
+            at += fmt::format("<{}", g.holder);
+            holders.insert(g.holder);
+        }
+    }
+    if (!holders.empty()) at += freed.empty() ? "; holders freed: none" : "; holders freed:";
+    for (const auto& f : freed) {
+        at += fmt::format(" {}>{}", f.holder, f.at);
+        if (f.mark != 0) at += f.mark;
+        said.insert(f.holder);
+    }
+    const auto unfreed = std::count_if(holders.begin(), holders.end(), [&](std::size_t h) { return !said.count(h); });
+    if (!holders.empty()) at += fmt::format("; unfreed at retirement {}", unfreed);
+    return at;
+}
+
+PoolGrowthReplay replay_pool_growths(const std::vector<ReplayAllocation>& record, std::uint32_t sim) {
+    constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+    struct Block {
+        std::size_t bytes = 0, ordinal = 0;
+        bool live = false, holder = false;
+    };
+    PoolGrowthReplay out;
+    std::vector<Block> blocks;   // (a pool's blocks number tens to hundreds: scanned whole, as the census scans)
+    std::vector<std::size_t> block_of(record.size(), kNone);
+    std::vector<std::pair<std::size_t, std::size_t>> frees;   // (the record's length at the free, the allocation)
+    for (std::size_t i = 0; i < record.size(); ++i) {
+        const auto& a = record[i];
+        if (a.sim != sim || a.bytes == 0 || a.freed == ReplayAllocation::kNotFreed) continue;
+        if (a.freed <= i || a.freed > record.size())
+            throw std::logic_error("plan: a recorded free outside its allocation's life");
+        frees.emplace_back(a.freed, i);
+    }
+    std::stable_sort(frees.begin(), frees.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+    auto next = frees.begin();
+    const auto free_before = [&](std::size_t position) {
+        for (; next != frees.end() && next->first <= position; ++next) {
+            auto& b = blocks.at(block_of.at(next->second));
+            b.live = false;
+            if (b.holder) {
+                b.holder = false;
+                out.holder_freed.push_back({b.ordinal, out.allocations, 0});
+            }
+        }
+    };
+    for (std::size_t i = 0; i < record.size(); ++i) {
+        free_before(i);
+        const auto& a = record[i];
+        // (a 0-byte allocation is no pool allocation: VmmSpace refuses them, PoolSimulation charges nothing)
+        if (a.sim != sim || a.bytes == 0) continue;
+        ++out.allocations;
+        // (best fit, PoolSimulation's: the smallest free block that holds it, taken only if the rule allows it)
+        auto best = kNone;
+        for (std::size_t k = 0; k < blocks.size(); ++k)
+            if (!blocks[k].live && blocks[k].bytes >= a.bytes &&
+                (best == kNone || blocks[k].bytes < blocks[best].bytes))
+                best = k;
+        if (best != kNone && pool_block_serves(blocks[best].bytes, a.bytes)) {
+            blocks[best].live = true;
+            blocks[best].ordinal = out.allocations;
+            block_of[i] = best;
+            continue;
+        }
+        // (the census's holder: the smallest live block the rule allows, the earliest taken of equal ones)
+        auto holder = kNone;
+        for (std::size_t k = 0; k < blocks.size(); ++k) {
+            const auto& b = blocks[k];
+            if (b.live && pool_block_serves(b.bytes, a.bytes) &&
+                (holder == kNone || b.bytes < blocks[holder].bytes ||
+                 (b.bytes == blocks[holder].bytes && b.ordinal < blocks[holder].ordinal)))
+                holder = k;
+        }
+        if (holder != kNone) blocks[holder].holder = true;
+        out.growths.push_back({out.allocations, a.bytes, holder == kNone ? 0 : blocks[holder].ordinal});
+        block_of[i] = blocks.size();
+        blocks.push_back({a.bytes, out.allocations, true, false});
+        out.pool = checked_resource_add(out.pool, a.bytes);
+    }
+    free_before(record.size());
+    return out;
+}
+
 std::vector<std::size_t> PoolSimulation::free_slots() const {
     std::vector<std::size_t> out;
     out.reserve(free_count_);
@@ -1620,6 +1707,7 @@ private:
             note_outside(ref, range, slot.inst, frames_);
             sims_[slot.inst.sim].release(slot.inst.charged);
             release_offset(slot.inst);
+            note_freed(slot.inst);
             slot.live = false;
             return;
         }
@@ -1628,7 +1716,17 @@ private:
         note_outside(ref, range, it->second, frames_);
         sims_[it->second.sim].release(it->second.charged);
         release_offset(it->second);
+        note_freed(it->second);
         live_.erase(it);
+    }
+
+    // A free told to the diagnostics' record: its allocation is the record's entry `born` -- with a record every
+    // pass runs (run_pass, settle off: evaluate_core), so every instance is born of one recorded allocation
+    void note_freed(const Instance& inst) {
+        if (!record_) return;
+        if (inst.born >= record_->size() || (*record_)[inst.born].site != inst.site)
+            throw std::logic_error("plan: a recorded free names no recorded allocation");
+        (*record_)[inst.born].freed = record_->size();
     }
 
     void release_offset(const Instance& inst) {
@@ -2246,6 +2344,9 @@ EvaluationResult PlanVariant::evaluate_core(std::span<const std::int64_t> bindin
                                             std::optional<std::uint32_t> offsets_sim) const {
     if (check_offsets && settle)
         throw std::logic_error("plan: offsets are checked on the every-pass replay (settle off)");
+    // (a record's frees name their allocations by place: every pass replayed, from an empty record)
+    if (record && (settle || !record->empty()))
+        throw std::logic_error("plan: a record is made on the every-pass replay (settle off), into an empty record");
     if (offsets_sim && (check_offsets || coverage_only || record || uses))
         throw std::logic_error("plan: a stage's offsets are made alone (no check, coverage, record or uses)");
     EvaluationResult result;

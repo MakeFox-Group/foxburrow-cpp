@@ -3,11 +3,11 @@
 //
 //   plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] [--offsets] [--sites a,b]
 //                   <k/file.key | store directory>...
-//   plan_eval_bench [--cuda N] [--unsettled] --diagnose <A.key>:<variant> <B.key>:<variant>
+//   plan_eval_bench [--cuda N] --diagnose <A.key>:<variant> <B.key>:<variant>
 //
 // --diagnose (E46): variant A evaluated at variant B's first verified binding beside B at its own, each allocation
-// recorded, settled as the daemon's check settles them (--unsettled: every pass replayed; the record's indices are
-// then not the daemon's), and R4's diagnosis of the two replays (diagnose_replays, the one a failed check logs),
+// recorded on the every-pass replay (settle off, as the daemon's diagnosis replays them: a record is made on no
+// other), and R4's diagnosis of the two replays (diagnose_replays, the one a failed check logs),
 // with each side's drafts' workspace bytes (the stand-ins' approximations): where a template answering inside its
 // verified range leaves the program a trace of that binding recorded. A stand-in use traced with more than one
 // (count, choice) at one geometry -- by A alone, B alone, or between them -- is said and stops the diagnosis.
@@ -186,10 +186,8 @@ int main(int argc, char** argv) {
     // (--sites a,b,...: each listed program site's body and the ops around it -- allocations by site, frees by the
     //  site they name where it is the same body's, loops by name -- the program's order to read a run against)
     std::vector<std::uint32_t> sites;
-    // (--diagnose A.key:i B.key:j: variant i of A at variant j of B's binding, against B -- E46; --unsettled: every
-    //  pass replayed, none skipped by the settle extrapolation -- the daemon's diagnosis settles)
+    // (--diagnose A.key:i B.key:j: variant i of A at variant j of B's binding, against B -- E46)
     std::vector<std::pair<std::filesystem::path, std::size_t>> diagnose;
-    bool unsettled = false;
     int idle_ms = 0;
     std::vector<std::filesystem::path> files;
     for (int i = 1; i < argc; ++i) {
@@ -208,7 +206,6 @@ int main(int argc, char** argv) {
             }
         }
         else if (arg == "--guards") guards = true;
-        else if (arg == "--unsettled") unsettled = true;
         else if (arg == "--diagnose") {
             if (i + 2 >= argc) {
                 std::fprintf(stderr, "--diagnose takes two <file.key>:<variant>\n");
@@ -242,20 +239,15 @@ int main(int argc, char** argv) {
     if (!diagnose.empty()) {
         // (the two files are the run: anything else asked beside them would be dropped unsaid)
         if (diagnose.size() != 2 || !files.empty() || guards || loops || offsets || !sites.empty() || timing) {
-            std::fprintf(stderr, "--diagnose takes one pair and no other files or modes (only --cuda, --unsettled)\n");
+            std::fprintf(stderr, "--diagnose takes one pair and no other files or modes (only --cuda)\n");
             return 2;
         }
         for (const auto& [path, vi] : diagnose) files.push_back(path);
     }
-    if (unsettled && diagnose.empty()) {
-        std::fprintf(stderr, "--unsettled is --diagnose's\n");
-        return 2;
-    }
     if (files.empty()) {
         std::fprintf(stderr, "usage: plan_eval_bench [--cuda N] [--repeat R] [--flush] [--idle MS] [--loops] "
                              "[--offsets] [--sites a,b] <k/file.key | store directory>...\n"
-                             "       plan_eval_bench [--cuda N] [--unsettled] --diagnose <A.key>:<variant> "
-                             "<B.key>:<variant>\n");
+                             "       plan_eval_bench [--cuda N] --diagnose <A.key>:<variant> <B.key>:<variant>\n");
         return 2;
     }
     std::sort(files.begin(), files.end());
@@ -319,7 +311,7 @@ int main(int argc, char** argv) {
         std::printf("binding:");
         for (std::size_t y = 0; y < sb.size(); ++y)
             std::printf(" %s=%lld", sb[y].name.c_str(), static_cast<long long>(binding[y]));
-        std::printf("%s\n", unsettled ? " (every pass replayed)" : " (settled, as the daemon's diagnosis)");
+        std::printf(" (every pass replayed)\n");
         // (each side's stand-in answers alone first -- an ambiguity inside one side is that side's -- then both: one
         //  between them is the two sides' disagreement, a kernel choice one keeps from another shape)
         for (int k : {0, 1, 2}) {
@@ -333,7 +325,7 @@ int main(int argc, char** argv) {
         }
         std::vector<foxburrow::plan::ReplayAllocation> record[2];
         for (int k = 0; k < 2; ++k) {
-            const auto result = side[k]->evaluate(binding, cuda, &record[k], nullptr, /*settle=*/!unsettled);
+            const auto result = side[k]->evaluate(binding, cuda, &record[k], nullptr, /*settle=*/false);
             if (!result.applies) {
                 std::printf("diagnose: side %c does not apply at the binding: %s\n", "AB"[k], result.reason.c_str());
                 return 1;

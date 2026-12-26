@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,24 @@ inline constexpr std::size_t kPoolReuseRatio = 4;
 constexpr bool pool_block_serves(std::size_t block, std::size_t asked) noexcept {
     return block >= asked && (asked > SIZE_MAX / kPoolReuseRatio || block <= asked * kPoolReuseRatio);
 }
+
+// A pool's growths in order (E45), the run's (the arena's census, PrivatePool) and the plan's (replay_pool_growths)
+// alike: each growth's ordinal among the pool's allocations, its bytes asked and its HOLDER -- the live block the
+// reuse rule would have taken had it been freed (the smallest live block pool_block_serves allows, the earliest of
+// equal ones), by the ordinal of the allocation that took it; 0: none. A holder's free is recorded once: its
+// ordinal, the pool's allocations at the free, and the run's mark ('x': freed by another thread than its taker;
+// 'c': gone at the growth's commit; the plan marks none).
+struct PoolGrowth {
+    std::size_t ordinal = 0, asked = 0, holder = 0;
+};
+struct HolderFree {
+    std::size_t holder = 0, at = 0;
+    char mark = 0;
+};
+// The growths' words, one rule for the run's [pool-growths] and the plan's [plan-growths], so the two lines set
+// side by side read alike: ` ordinal:asked<holder` a growth, then `; holders freed: holder>at` and the count of
+// holders still unfreed at the end.
+std::string pool_growths_text(const std::vector<PoolGrowth>& growths, const std::vector<HolderFree>& freed);
 
 // A freed slot is reused by the smallest free slot that holds the request and that pool_block_serves allows; with
 // none, the pool grows by the request. Without capture (no graph pool) every allocation is charged as asked and

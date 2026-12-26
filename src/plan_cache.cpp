@@ -1410,24 +1410,22 @@ void say_plan_growths(const StageCursor& cursor, const std::string& owner) noexc
                          result.reason);
             return;
         }
-        std::size_t ordinal = 0, pool = 0, growths = 0;
-        std::string at;
-        for (const auto& a : record) {
-            // (a 0-byte allocation is no pool allocation: VmmSpace refuses them, PoolSimulation charges nothing)
-            if (a.sim != replay.sim || a.bytes == 0) continue;
-            ++ordinal;
-            if (a.pool_after > pool) {
-                at += fmt::format(" {}:{}", ordinal, a.bytes);
-                ++growths;
-                pool = a.pool_after;
-            }
-        }
+        // (the growths block by block, holders named as the run's census names them; the block replay must grow
+        //  what PoolSimulation grew -- the plan's own pool -- or its holders are not the plan's, and that is said)
+        const auto blocks = replay_pool_growths(record, replay.sim);
+        std::size_t pool = 0;
+        for (const auto& a : record)
+            if (a.sim == replay.sim) pool = std::max(pool, a.pool_after);
+        if (blocks.pool != pool)
+            spdlog::warn("[plan-growths] owner={}: the block replay grew {} bytes where the plan's pool simulation "
+                         "grew {}: its holders below are not the plan's (a replay defect)", owner, blocks.pool, pool);
         // (the replay's time said: it runs on the stage's thread before its claim is released, the lane busy; the
         //  list unbounded, as [pool-growths]' is -- one entry a growth, said only for a stage that drew past its plan
         //  itself)
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         spdlog::info("[plan-growths] owner={} sim={} allocations={} growths={} pool={} replay_ms={:.1f}:{}", owner,
-                     replay.sim, ordinal, growths, pool, ms, at);
+                     replay.sim, blocks.allocations, blocks.growths.size(), pool, ms,
+                     pool_growths_text(blocks.growths, blocks.holder_freed));
     } catch (const std::exception& e) {
         try {
             spdlog::warn("[plan-growths] owner={}: the plan's growths could not be replayed: {}", owner, e.what());

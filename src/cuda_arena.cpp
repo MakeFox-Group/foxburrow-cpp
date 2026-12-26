@@ -3629,25 +3629,7 @@ void Arena::retire_execution_pool_(const std::string& owner, bool final) noexcep
                     // (one entry a growth: a stage's pool grows tens to hundreds of times, ~25 bytes an entry, and
                     //  the line is said only for a stage that overdrew)
                     if ((!p.growth_at.empty() || p.growth_at_lost) && space_.execution_overdraft(owner) != 0) {
-                        std::string at;
-                        std::set<std::size_t> holders, freed;
-                        for (const auto& g : p.growth_at) {
-                            at += fmt::format(" {}:{}", g.ordinal, g.asked);
-                            if (g.holder != 0) {
-                                at += fmt::format("<{}", g.holder);
-                                holders.insert(g.holder);
-                            }
-                        }
-                        if (!holders.empty())
-                            at += p.holder_freed.empty() ? "; holders freed: none" : "; holders freed:";
-                        for (const auto& f : p.holder_freed) {
-                            at += fmt::format(" {}>{}", f.holder, f.at);
-                            if (f.mark != 0) at += f.mark;
-                            freed.insert(f.holder);
-                        }
-                        const auto unfreed = std::count_if(holders.begin(), holders.end(),
-                                                           [&](std::size_t h) { return freed.count(h) == 0; });
-                        if (!holders.empty()) at += fmt::format("; unfreed at retirement {}", unfreed);
+                        const auto at = foxburrow::plan::pool_growths_text(p.growth_at, p.holder_freed);
                         queue_region_report_locked_({fmt::format("[pool-growths] dev={} owner={} allocations={} "
                                                                  "growths={}{}:{}", device_, owner, p.allocations,
                                                                  p.growths,
@@ -4156,7 +4138,7 @@ bool Arena::free_pool_block_locked_(std::uintptr_t base) noexcept {
         // (E45: a growth's holder freed: when, among the pool's allocations, and by whom)
         block.holder = false;
         try {
-            pool.holder_freed.push_back(PrivatePool::HolderFree{
+            pool.holder_freed.push_back(foxburrow::plan::HolderFree{
                 block.ordinal, pool.allocations, std::this_thread::get_id() != block.taker ? 'x' : '\0'});
         } catch (...) {
             pool.growth_at_lost = true;
@@ -5014,16 +4996,19 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (const auto made = pool_blocks_.find(s.base); made != pool_blocks_.end())
                 made->second.ordinal = pool.allocations;
             try {
-                pool.growth_at.push_back(PrivatePool::GrowthAt{pool.allocations, asked, holder_ordinal});
+                pool.growth_at.push_back(foxburrow::plan::PoolGrowth{pool.allocations, asked, holder_ordinal});
                 if (holder_base != 0) {
                     const auto h = pool_blocks_.find(holder_base);
                     if (h != pool_blocks_.end() && h->second.pool == pool_id && h->second.live &&
                         h->second.ordinal == holder_ordinal)
                         h->second.holder = true;
                     else if (std::none_of(pool.holder_freed.begin(), pool.holder_freed.end(),
-                                          [&](const PrivatePool::HolderFree& f) { return f.holder == holder_ordinal; }))
+                                          [&](const foxburrow::plan::HolderFree& f) {
+                                              return f.holder == holder_ordinal;
+                                          }))
                         // (once: another thread's growth may have named it and recorded its free already)
-                        pool.holder_freed.push_back(PrivatePool::HolderFree{holder_ordinal, pool.allocations, 'c'});
+                        pool.holder_freed.push_back(
+                            foxburrow::plan::HolderFree{holder_ordinal, pool.allocations, 'c'});
                 }
             } catch (...) {
                 pool.growth_at_lost = true;

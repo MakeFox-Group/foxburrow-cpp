@@ -23,6 +23,7 @@
 #pragma once
 
 #include "foxburrow/alloc_owner.hpp"
+#include "foxburrow/pool_simulation.hpp"   // PoolGrowth, HolderFree: the growth record the plan's replay shares
 #include "foxburrow/ring_model.hpp"  // [ring-ab] parity twins
 #include "foxburrow/vmm_space.hpp"   // the VMM core the arena rides on
 
@@ -1843,16 +1844,9 @@ private:
         //  another thread's growth is carving has no ordinal until that growth commits, so a census in that window
         //  passes it over and may name a larger holder or none: diagnostic noise, one pool's threads only.)
         //  `growth_at_lost`: a growth or free whose record could not be kept, so the lists are incomplete and say so.)
-        struct GrowthAt {
-            std::size_t ordinal = 0, asked = 0, holder = 0;   // (holder 0: no live block held the request)
-        };
-        struct HolderFree {
-            std::size_t holder = 0, at = 0;
-            char mark = 0;   // (0: freed by its taker's thread; 'x': by another; 'c': gone at the growth's commit)
-        };
         std::size_t allocations = 0;
-        std::vector<GrowthAt> growth_at;
-        std::vector<HolderFree> holder_freed;
+        std::vector<foxburrow::plan::PoolGrowth> growth_at;
+        std::vector<foxburrow::plan::HolderFree> holder_freed;
         bool growth_at_lost = false;
         std::set<std::uintptr_t> blocks;
         // (E36) the pool's load-phase blocks (PoolBlock::off_phase), and the threads ARMED -- one of whose blocks

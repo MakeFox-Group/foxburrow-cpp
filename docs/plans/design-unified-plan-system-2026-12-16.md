@@ -6588,8 +6588,14 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
       the span); the cache's index, the reuse walk's validity test, fitting_block_state_locked_, the census and the
       holder, the growth diagnostics and the block-size lists compared with the simulated pool read it. Release,
       poison, quarantine and the region's run-only filing keep the span (the bytes the card holds). The run's reuse
-      is then the simulation's rule on the simulation's sizes, wherever the space found room. Audit running; build
-      running.
+      is then the simulation's rule on the simulation's sizes, wherever the space found room. It also closes an
+      overdraw the old rule allowed: a lent 2 MiB span served an ask past the bytes it was funded for
+      (fund_span_locked_ funds the ask).
+      AUDIT 1 (006d1246): no defect in the arena; every remaining span use is physical. MEDIUM -- the run trace
+      wrote the span as the block (`a<asked>/<span>`), so pool_replay.py would have replayed the old reuse on lent
+      blocks and named a departure that is gone; LOW -- the block-size diagnostics' docs said "sizes of the blocks";
+      NITs -- pool_replay.py's header, the trace field's reader. ALL FIXED in 54f44767 (the trace writes carved;
+      note_run_allocation_locked_ takes the base and the carved bytes; docs say carved). Re-audit and build running.
     - NOT FIXED BY IT (E64, opened below): the donor path's physical cost. Each donor block still holds whole
       granules past its ask (granule slack, counted in `held` against the budget): with the fix a stage's ~47 blocks
       cost at most ~94 MiB of slack where the cascade cost 492.

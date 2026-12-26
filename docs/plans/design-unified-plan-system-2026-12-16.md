@@ -5117,6 +5117,18 @@ kind since 22:42 (pool-refusals: other-class only, in load runs); stays open. P3
   from a right plan under concurrency), with the program's order changed, not only its blocks' reuse. NEXT: E45 and
   E46 are one question -- what in a concurrent run changes its allocations -- read together at the next occurrence
   (both now carry [pool-refusals]; the offsets line names the first conflict's site and op).
+  SWEEP 12-26 01:3x-01:5x (every [plan-offsets-run] line 12-23 - 12-26, 36,400 runs over 34 ops), every departure
+  classified: (1) MOSS skipped counts are First-Block-Cache's skipped forwards (E45 b); H3's first-pass 53-63 its
+  own fbcache ([minimax_h3] fbcache); (2) the H3 second pass: E65, fixed; (3) every other skipped count -- LTX
+  ltx_dit_sample 241-304 (5 runs), SDXL denoise_base 22-25 (5), anima_dit_sample 135 (1) -- is a run its job's
+  cancel cut short: each job has a [cancel] (cancelled / ended / fenced) in its stage's window, LTX's and Anima's
+  fbcache off; (4) conflicts outside E65: text_encode 1 (14 runs, 12-23, before E52's fix), moss 13 (12-22/23,
+  before E38/E42), and E46's one run. So E46 stays the ONLY unexplained departure in 36,400 runs; no recurrence
+  in 757 ltx_dit_sample runs since; its "stream" verdict is not the cause (23 other stream-verdict runs at 0).
+  THE LINE COULD NOT SAY A RUN WAS CUT: failed=0 on every cancelled run (failed is the measurement's). Fixed
+  (af35308d): stage_completed= on the run line (the runner's success through close_stage_offsets: 1, 0 cut short,
+  -1 the region ended before the stage's close), so a reading tells a cut run from a departure without the job's
+  cancel lines. E46 stays OPEN on its next occurrence, read with stage_completed and the departure's first site.
 **P3 READING 12-24 03:1x (glucose ae22bd884b6a8744, 1.2 h since the 01:51:42 restart -- three restarts for E46's
 repro, the store kept on disk; p3c.py window from 07:51Z):** GET /plan settle_checks 2,462, differences 0,
 refusals 0, errors 0; run_verify 73 answers, 49 verified, 0 misses, 0 unsettled. since.log: 0 template discards, 0

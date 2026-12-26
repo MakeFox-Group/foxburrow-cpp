@@ -3042,6 +3042,10 @@ struct Arena::StageRegion {
     bool stream_set = false;
     bool failed = false;             // no further sub-spans (a sub-span or a fence that could not be recorded)
     bool retired = false;            // ended: released then, or at its last live sub-span's free
+    // whether its stage completed, as the runner's close says it (1; 0: ended early -- a cancel, a failure: its
+    // program's rest never run, so `skipped` counts what was cut, not a departure); -1: the region ended before the
+    // stage's close (a pool closed part-way)
+    std::int8_t stage_completed = -1;
     bool released = false;           // its block given back and its run reported (once)
     bool quarantined = false;        // its block quarantined (an unrecordable stream): said once
     std::pmr::unsynchronized_pool_resource nodes;
@@ -3255,7 +3259,7 @@ void Arena::offer_stage_offsets(const std::string& owner, std::shared_ptr<foxbur
     }
 }
 
-void Arena::close_stage_offsets(const std::string& owner) noexcept {
+void Arena::close_stage_offsets(const std::string& owner, bool completed) noexcept {
     {
         ReportingLock lk(*this);
         offered_regions_.erase(owner);
@@ -3264,6 +3268,7 @@ void Arena::close_stage_offsets(const std::string& owner) noexcept {
                 pool != private_pools_.end() && pool->second.region) {
                 const auto region = std::move(pool->second.region);   // (the pool serves no later stage from it)
                 pool->second.region.reset();
+                if (!region->retired) region->stage_completed = completed ? 1 : 0;
                 end_region_locked_(*region);
                 if (!abandoned_.load(std::memory_order_relaxed) && !completion_failed()) drain_pool_caches_locked_();
             }
@@ -3524,7 +3529,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             "skipped={} loop_stops={} other_stream={} "
                             "other_thread={} "
                             "fenced={} conflicts={} unplanned={} inputs={} unscoped_inputs={} off_program={} held={} "
-                            "region_refused={} retries={} detached={} loops={} passes={} failed={} lost={} "
+                            "region_refused={} retries={} detached={} loops={} passes={} failed={} "
+                            "stage_completed={} lost={} "
                             "served={} overdrawn={} undeclared={} declared_kept_mib={:.1f} "
                             "declared_off_program_mib={:.1f} off_released_mib={:.1f} off_live_at_program={} "
                             "borrowed_tail_peak_mib={:.1f}{}",
@@ -3540,7 +3546,8 @@ Arena::RegionReport Arena::release_region_locked_(StageRegion& r) noexcept {
                             c.off_program, c.held, c.region_refused, c.retries, c.detached,
                             r.cursor->loops_entered(),
                             r.cursor->passes_begun(),
-                            r.failed ? 1 : 0, c.lost, c.served, c.overdrawn, undeclared ? 1 : 0,
+                            r.failed ? 1 : 0, static_cast<int>(r.stage_completed), c.lost, c.served, c.overdrawn,
+                            undeclared ? 1 : 0,
                             static_cast<double>(terms.kept) / 1048576.0,
                             static_cast<double>(terms.off_program) / 1048576.0,
                             static_cast<double>(c.off_released_bytes) / 1048576.0, c.off_live_at_program,

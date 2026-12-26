@@ -110,7 +110,7 @@ public:
     }
     ~StageOffsetsRun() {
         if (cursor_) foxburrow::plan::set_stage_cursor({});
-        if (arena_ && owner_) arena_->close_stage_offsets(*owner_);
+        if (arena_ && owner_) arena_->close_stage_offsets(*owner_, succeeded_);
         // (E38: after the close -- its regions released, their verdicts on the cursor -- the run's verdict on an
         //  answer that left R3's gap to it, once: completed only when the stage succeeded at its one attempt -- a
         //  failure, a cancel or an in-place retry, all handled inside the runner, completed nothing it can vouch for)

@@ -2470,6 +2470,11 @@ ALSO for 9f (B)'s gate: OFF (off_program_peak_bytes) against the plan's declared
   written now: the branch runs only where has_nvfp4_tensorcores is false (pre-Blackwell), glucose's two cards are
   Blackwell and no Ada card is routed VIDEO, so neither the fix nor its reading can be exercised -- untested code
   is not production-ready. Held OPEN on the trigger above.
+  RE-READ 12-26 02:1x (prod queue, the last day by worker and type, read-only; nvidia-smi on sucrose and maltose):
+  VIDEO ran on 43 (glucose, 672) and 45 (sucrose, 665: one RTX 5090, compute 12.0) only; maltose (41: 4 x 4070
+  SUPER, 4070 Ti -- Ada 8.9 -- and 2 x 5070) ran none, its 3090 Ti gone. The branch still has no route. Refusing the
+  plan on a card without FP4 tensor cores (so an unmeasured term could never run) would forbid video on such a card
+  -- a user-facing limit, the owner's call, not taken; the item stays on its trigger.
 
 - [x] **E28** (CLOSED 12-24 16:3x: 0 template discards and no repeated not_prepared probe in every P3 reading of 12-23 20:00-12-24 15:13 (six builds)) (FOUND 12-20 05:13 on glucose, the P3 reading; FIX WRITTEN 12-20, built with E23's next build) **P3's
   measure mixed coverage probes' traces with jobs', so "traces settled" could not be read.** Evidence: the [plan]

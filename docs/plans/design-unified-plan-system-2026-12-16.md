@@ -5212,6 +5212,9 @@ E45/E46: none in 5.7 h; open.
   AUDIT 3 (02ebac3f): no finding above NIT (the claim before mu_ is no inversion: CaptureSensitiveClaim never
   blocks; the generation check exact -- only begin_fill, release and rename mint one, a reclaim keeps it). NIT
   fixed: a capture refusal's reason says the vacate is deferred to a later reap (in the next build; a log string).
+  READING 12-26 01:5x (glucose logs 12-24 12:23 - 12-26 01:5x): no `[weight-fill] ... commit refused` since the
+  one of 12-24 12:22:59 -- 131 LOAD_EMBED loads on 12-25/26 and every other slot fill committed. The named reason
+  and the vacate wait for the next refusal; OPEN on that trigger alone.
 - [ ] **E49** (FOUND 12-24 13:0x, the watch's first live events) **three served-plan proofs failed on glucose
   630d09c3 (cuda0, the 5090), each caught and self-corrected by the system, each a defect by P3's rule.**
   (1) 11:37:32 h3_image_encode, job 35804278 (a cold load of tenErosMaxCompact, a served region of 686.1 MiB):

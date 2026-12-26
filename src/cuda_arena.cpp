@@ -4287,13 +4287,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (!arrival) ++making->counts.run_only;
         }
     } making_refused{making, making_offset, making_bytes, making_input, making_prepared, making_retry};
-    // (E40: a growth attempt of a traced size that adds no block to the pool -- refused, its pool closed meanwhile,
-    //  served from a ring entry or a slot, or its region's first sub-span unrecorded -- gives back what it took: a
-    //  passed planned growth, or the trace itself (re-armed at 0, so the growth that does happen is traced too; the
-    //  attempt's record stays said). `traced_size` is
-    //  cleared the moment the block is the pool's (just before the growth's counting, below), so whatever the call
-    //  does after keeps it. Destroyed under the lock, as above. Two attempts of one size overlapping in serve()'s
-    //  unlocked window, or a re-arm there, can misplace one count: a diagnostic's, arming once a segment)
+    // (E40: a growth attempt of a traced size that counts no growth -- refused, its pool closed meanwhile, served
+    //  from a ring entry or a slot, or its region's first sub-span unrecorded -- gives back what it took: a passed
+    //  planned growth, or the trace itself (re-armed at 0, so the growth that does happen is traced too; the
+    //  attempt's record stays said). `traced_size` is cleared the moment the block is the pool's (just before the
+    //  growth's counting, below), so whatever the call does after keeps it, but for the region's failure there.
+    //  Destroyed under the lock, as above. Two attempts of one size overlapping in serve()'s unlocked window, or a
+    //  re-arm there, can misplace one count: a diagnostic's, arming once a segment)
     PoolId traced_pool{};
     std::size_t traced_size = 0;
     bool traced_took_trace = false;   // (the attempt took the trace itself, not a passed growth)
@@ -4984,7 +4984,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
     //  none; the region's own fresh block is no growth past the cache. The states were read before serve() dropped
     //  the lock: a block another thread readied meanwhile is still named, a diagnostic's noise.)
     // (E40: the block is the pool's now -- a growth of it happened -- so nothing is given back; kept for a region
-    //  whose first sub-span then fails, which releases the block: given back there)
+    //  whose first sub-span then fails: that allocation fails, no growth is counted for it, and its block goes with
+    //  the failed region at its end -- the trace given back there, so the next growth of the size is traced)
     const auto traced_committed = traced_size;
     traced_size = 0;
     if (pool_id != PoolId{} && !making)
@@ -5060,12 +5061,13 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             out.span = Span{base, making_bytes};
         } catch (...) {
             // (the region is made but its first sub-span cannot be recorded: the region serves no more, and this
-            //  allocation fails as an allocation that could not be recorded does; the block is released with it)
+            //  allocation fails as an allocation that could not be recorded does; the block stays the failed region's,
+            //  released with it at the region's end)
             making->failed = true;
             out.fail = VmmSpace::Fail::poisoned;
             out.span.reset();
             out.error = std::current_exception();
-            traced_size = traced_committed;   // (E40: no block of this growth stays the pool's)
+            traced_size = traced_committed;   // (E40: this allocation failed, no growth counted: given back)
         }
     }
     return out;

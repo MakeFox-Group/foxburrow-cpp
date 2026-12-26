@@ -6274,6 +6274,11 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**READING 12-26 03:49 local (the held boot, 1.7 h, 445 stages).** 0 [error], 0 discards, 0 overdrafts, 0
+[plan-growths], 0 conflicts on any op; settle_checks 1,074, differences 0, refusals 0, errors 0. E66: 72 loads past
+500 MiB, 0 under 1 GB/s. E45: cuda1's text encodes grew 42-47 times (12 runs), no overdraft. E65: one H3 run, skipped
+0, conflicts 0 (a one-pass job; no two-pass second pass yet). E64: lent_carves 0 on both cards; slack peak 31.0 MiB.
+
 **P3 READING 12-26 03:13 local (the held boot on efdf68ab since 02:05:29, 1.1 h, store cold at its start; the snapshot
 logger still stopped, so log and GET /plan alone).** GET /api/v1/plan: settle_checks 500, differences 0, refusals 0,
 errors 0; offset_checks 515, offset_errors 0; failures 0; run_verify 10 answers, 9 verified, 0 misses. Log: 0

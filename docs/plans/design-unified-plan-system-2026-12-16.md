@@ -3990,7 +3990,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   replays 195-249 ms: the cost estimate of ~40 ms a step was the replay's setup, not its steps). 0 overdrafts,
   undeclared, overdrawn, conflicts, unscoped inputs, lost walks, plan-proof failures, discards or [error] lines in
   the window. The perfect walk over the new store: 188 walks, 16,378,490 allocations, 0 cursor defects. E51 CLOSED.
-- [ ] **E37** (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
+- [x] **E37** (CLOSED 12-26 04:5x with E64's prod proof: the slack it found was the donor path's, now lent and packed; slack peak 31.0 MiB on the held boot against 50-1,347 on 12-23) (FOUND 12-22 21:13, the P3 reading; DIAGNOSTICS 8e1b9788 + edbf043a, built, to deploy) **A funded stage
   failed plan_overdraft on granule slack.** Job 35754000 (LTX video, 5080, ltx_dit_sample, 20:30:00): a 520 KiB
   transient ask refused "after reclaim: funding the span and its edge granules passes the budget" with held
   15,812,526,080 against budget 15,810,428,928 (2 MiB over). The stage was INSIDE its plan: claim 4,000 MiB
@@ -4436,7 +4436,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   second pass linked all three (ninja_exit=0, plan_rules_check PASSED 0 failures, every binary newer than the
   commit). DEPLOYED to glucose 12-26 02:05:29 (pid 314890; carries E45, E64, E65, stage_completed, E66; store
   cold).
-- [ ] **E65** (FOUND 12-26 01:3x, a sweep of every op's [plan-offsets-run] since 12-23 for E46's kind) **the second
+- [x] **E65** (CLOSED 12-26 04:5x: prod's two-pass second passes on the held boot, jobs 35858758 and 35858879, skipped 0 conflicts 0 stage_completed 1, where 126 of 127 departed before the fix) (FOUND 12-26 01:3x, a sweep of every op's [plan-offsets-run] since 12-23 for E46's kind) **the second
   pass of a two-pass H3 video leaves its program at sampler step 0, every run.** Of 522 h3_dit_sample runs on 12-25/26,
   127 were a job's SECOND h3_dit_sample (the two-pass refine: H3 runs two-pass above [minimax_h3]
   two_pass_above_pixels) and 126 of those read skipped=3 conflicts=13 (one 7); every one-pass run and every first pass
@@ -4492,7 +4492,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   REFUTED: a template evaluated at a new geometry agrees with its verifying trace, slot 1 included. The LOW
   comment reworded (the request's trace records the latents, their layouts symbolic; the audio is also the
   stage's output) -- comment only, in the next build. TO CLOSE: prod's two-pass second passes at conflicts 0.
-- [ ] **E64** (FOUND 12-26 00:3x, E45's cause reading) **a workspace carve the durable band lends holds whole granules
+- [x] **E64** (CLOSED 12-26 04:5x: proven in prod -- 54 lent carves on cuda0 03:5x-04:4x, 54 returned, lent 0 between, lent_unrecorded 0, the card's workspace slack peak 31.0 MiB, 0 overdrafts) (FOUND 12-26 00:3x, E45's cause reading) **a workspace carve the durable band lends holds whole granules
   per block.** VmmSpace::va_take_locked_'s donor path (vmm_space.cpp 573-607) gives each workspace span that the
   workspace band cannot place a run of whole 2 MiB granules, align_up(bytes, gran_), so a pool of small blocks
   carved there holds a granule each: moss_text_encode's 47-block pool on cuda1 at its budget costs up to ~94 MiB of
@@ -4982,7 +4982,7 @@ moss_dit_sample 98%. Items 5 and 9 OPEN (cold store).
 **DEPLOY 12-23 21:19:03 local: glucose on b677e760 (E44; the binary linked 21:18:30, after the comment-only
 b677e760), build id 6197d4eee5329b97, answering 21:19:08. The store is cold again. To read: H3 LoRA stages' durable
 peaks against their plan (0 overdrafts), and E42/E43 as before.**
-- [ ] **E45** (FOUND 12-23 22:2x, prod monitor) **a stage's execution pool outgrows its workspace plan when another
+- [x] **E45** (CLOSED 12-26 04:5x: with the donor path live in prod -- 54 lent carves on cuda0 -- every execution pool grew at its plan's deterministic count and 0 stages overdrew in 742 stages; its cause, the pool reading a lent span, fixed in 006d1246 and removed at its root by E64) (FOUND 12-23 22:2x, prod monitor) **a stage's execution pool outgrows its workspace plan when another
   stage runs on the same card.** Five workspace overdrafts on glucose cuda0 22:07-22:18 (b677e760), none 21:19-22:07:
   sdxl_denoise_base 35787096 (+215,404,032 B), 35787179 (+79,151,616), 35787420 (+199,441,408); moss_text_encode
   35787297 (+66,010,624), 35787455 (+22,377,984). All shadow runs (served=false), each against the same plan its
@@ -6274,6 +6274,17 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**READING 12-26 04:49 local (the held boot, 2.7 h, 742 stages).** 0 [error], 0 discards, 0 overdrafts, 0 [plan-growths], 0
+conflicts on any op; settle_checks 1,410, differences 0, refusals 0, errors 0. E64 PROVEN: cuda0 made 54 lent carves
+(03:5x-04:4x, the band crossing under the H3 and LTX traffic) and returned all 54 -- lent 0 at every reading,
+lent_unrecorded 0, the workspace slack peak 31.0 MiB, no overdraft: CLOSED, and E37 with it. E45: with those donor
+carves live, every pool grew at its plan's deterministic count (ltx_dit_sample 191-196, the H3 second pass ~350,
+cuda1's text encodes 42-46) and 0 stages overdrew: CLOSED. E65 PROVEN: two two-pass jobs' second passes (35858758,
+35858879: stage #8) skipped 0 conflicts 0 stage_completed 1: CLOSED. E66: 154 loads past 500 MiB, 1 under 1 GB/s --
+LTX-AudioConnector at 0.60 GB/s with ring wait 0 ms, on the band path (0 on a fill stream): not the staging wait E66
+fixed but E53's "NOT IN THIS STEP" band-path load, the caller's stream behind its lane's kernels; read against
+E66's baseline over the day before closing either.
+
 **READING 12-26 03:49 local (the held boot, 1.7 h, 445 stages).** 0 [error], 0 discards, 0 overdrafts, 0
 [plan-growths], 0 conflicts on any op; settle_checks 1,074, differences 0, refusals 0, errors 0. E66: 72 loads past
 500 MiB, 0 under 1 GB/s. E45: cuda1's text encodes grew 42-47 times (12 runs), no overdraft. E65: one H3 run, skipped

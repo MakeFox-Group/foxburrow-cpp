@@ -4516,6 +4516,11 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   MOSS jobs (the prod ones in the window included) on cuda0 (32 GB), so no card reached the band-crossing state
   -- a testset cannot pin a card. The mechanism is proven by vmm_check case 22; its prod proof waits for cuda1 at
   its budget (the 00:25 state: a cold load beside two DiTs).
+  TESTSET 2 01:2x (e64_donor_cuda1.ini: the same 8 jobs pinned to lane 4, cuda1's one lane, by the job's `gpu`
+  parameter, http_server.cpp ?gpu=N): 8/8 ok, 0 overdrafts, growths 45-53; lent_carves 0 again -- alternating two
+  DiTs on one lane evicts and reloads without leaving a live durable span above a full workspace band, the state the
+  donor needs (the 00:25 run had a cold 3.9 GB text load and the moss_dit evictions racing a second job). Not
+  provokable by a testset without fault injection; E64's prod proof stays on the trigger.
 - [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0

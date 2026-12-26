@@ -4367,6 +4367,17 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (planned growths of 512 B are many), so their makers are not traced yet. NEXT: name them -- the [train-pool]
   histograms say only the size; the run trace of a traced segment, or a trace that arms 512 B by count (the
   real pool's 7th..12th growth past the simulation's count), names the allocations.
+  WRITTEN 19:1x-19:3x (4473847e, 59db5b1c, then the next commit): the self-arming trace now arms a size the simulation
+  grows too -- TrainRun::unsimulated_pool carries the sizes; at arming (after the first on_card's state and prewarm)
+  each is armed with THIS segment's plan's simulated count of it less the blocks of it the pool holds already
+  (Arena::trace_pool_growth's (bytes, to pass); PrivatePool::traced_growth size -> growths still to pass); a growth
+  attempt that passes one and then fails is given back (TracedCountBack); arming says planned, held and pass per size
+  (`[train-pool] side=traced-armed`), and names an extra that grew BEFORE arming (held > planned: the traced growth
+  may then be a planned one -- a limit no count can lift, said rather than hidden); the segment end's word for an
+  armed size whose growth past the plan never came is `traced-not-reached` (was traced-not-grown, and "only sizes
+  the simulation never grew are traced" no longer holds). AUDITED twice (HIGH: the count started after the state
+  and prewarm grew -- fixed by subtracting the held blocks; MEDIUM: the previous segment's plan -- fixed, this
+  segment's; LOWs: no arming record, a refused growth drifting the count -- fixed).
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
   (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6

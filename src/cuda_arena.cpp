@@ -4287,6 +4287,21 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             if (!arrival) ++making->counts.run_only;
         }
     } making_refused{making, making_offset, making_bytes, making_input, making_prepared, making_retry};
+    // (E40: a growth attempt that passed a traced size's planned growth, given back when the attempt fails -- a
+    //  refused growth adds no block, so the count is the pool's growths of it; destroyed under the lock, as above)
+    PoolId traced_pool{};
+    std::size_t traced_passed = 0;
+    struct TracedCountBack {
+        std::map<PoolId, PrivatePool>& pools;
+        const PoolId& pool;
+        const std::size_t& size;
+        const AllocOut& out;
+        ~TracedCountBack() {
+            if (size == 0 || out.fail == VmmSpace::Fail::ok) return;
+            if (const auto p = pools.find(pool); p != pools.end())
+                if (const auto t = p->second.traced_growth.find(size); t != p->second.traced_growth.end()) ++t->second;
+        }
+    } traced_count_back{private_pools_, traced_pool, traced_passed, out};
     // (the region branch walked this allocation, on the stage's thread: only such a one may carry the cursor's
     //  pending match line into the run trace; any other leaves it pending for the stage's own allocation)
     bool walked = false;
@@ -4575,8 +4590,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
         // (one attempt per traced size, under the arena's lock, once its planned growths have passed: erased now,
         //  so a record that cannot be made is lost, and the segment's end names the traced sizes never said --
-        //  Arena::traced_pool_growth. Reached by every attempt to grow -- a reuse returned above; a region's
-        //  making too, which a graph pool never has)
+        //  Arena::traced_pool_growth. Reached by every attempt to grow (a reuse returned above; a graph pool has
+        //  no region); a passed growth the attempt then fails is given back, TracedCountBack)
         bool traced = false;
         if (!pool.traced_growth.empty())
             if (const auto t = pool.traced_growth.find(align_up(bytes)); t != pool.traced_growth.end()) {
@@ -4585,6 +4600,8 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                     traced = true;
                 } else {
                     --t->second;
+                    traced_pool = pool_id;
+                    traced_passed = t->first;
                 }
             }
         const bool said = (pool.execution_workspace && threshold && bytes >= threshold) || traced;

@@ -1528,6 +1528,12 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             for (const auto size : sizes) {
                 const auto p = planned[size], h = held[size];
                 traced.emplace_back(size, p > h ? p - h : 0);
+                // (said, so the trace is read right: held past the plan's count means an extra of this size grew
+                //  before the trace could see it -- the state, the dropout, the prewarm -- and the traced growth is
+                //  then the next one, a planned one most likely)
+                spdlog::info("[train-pool] side=traced-armed job={} steps={}..{} bytes={} planned={} held={} pass={}{}",
+                             job.id(), begin, end, size, p, h, p > h ? p - h : 0,
+                             h > p ? " (an extra grew before arming: the traced growth may be a planned one)" : "");
             }
         }
         if (!traced.empty() && !session->trace_pool_growth(traced))
@@ -1780,8 +1786,9 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     // grow names both pools and the blocks it missed (every segment under [training] pool_trace). Before the
     // commit and with the session alive, so a diagnostic that cannot be made is lost, never the segment.
     try {
-        // (the sizes armed at the segment's start that its pool never grew; the run's word was consumed there,
-        //  so a comparison that throws leaves nothing stale; a line that cannot be said costs only itself)
+        // (the sizes armed at the segment's start whose growth past the plan never came; the run's word was
+        //  consumed there, so a comparison that throws leaves nothing stale; a line that cannot be said costs only
+        //  itself)
         // (and the traced growths' holders still live at this read: no [pool-growth-holder] line has said them)
         if (session) try {
             const auto traced = session->traced_pool_growth();

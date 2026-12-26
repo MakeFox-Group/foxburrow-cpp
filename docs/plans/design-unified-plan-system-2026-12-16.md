@@ -4419,7 +4419,13 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   unobservable; NIT -- the fallback's pending event unsaid. ALL FIXED (1f0b10e9): ONE borrow for both directions,
   take_free_locked_ (the first completed buffer, else the oldest; ready_picks counted) and settle_borrowed_ (the
   wait outside the lock, ev_syncs / ev_block_ns, the ns for E53's tally); the last error cleared only when
-  cudaPeekAtLastError reads NotReady; the header reworded. Re-audit and build running.
+  cudaPeekAtLastError reads NotReady; the header reworded.
+  RE-AUDIT (1f0b10e9): no CRITICAL/HIGH/MEDIUM; both callers take under the lock and settle outside it, the guard
+  active at both, behaviour preserved but the pick. LOW -- the peek guard was a no-op (the NotReady query has
+  already made NotReady the thread's last error) and its comment overclaimed: the plain clear restored, the
+  comment saying exactly that; LOW -- GET status' comment described ev_syncs as before E66 (it now counts only
+  borrows that synchronized an unfinished DMA, and fell at E66): reworded, ready_picks named. NIT kept: up to N
+  queries under the ring's lock (8 buffers a card; driver queries of ~1-3 us). FIXED efdf68ab. Building.
 - [ ] **E65** (FOUND 12-26 01:3x, a sweep of every op's [plan-offsets-run] since 12-23 for E46's kind) **the second
   pass of a two-pass H3 video leaves its program at sampler step 0, every run.** Of 522 h3_dit_sample runs on 12-25/26,
   127 were a job's SECOND h3_dit_sample (the two-pass refine: H3 runs two-pass above [minimax_h3]

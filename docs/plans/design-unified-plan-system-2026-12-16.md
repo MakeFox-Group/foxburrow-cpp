@@ -4410,10 +4410,19 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
     same pattern (a formula picked because two traced values agree): plan_trace.cpp:548 attributes a span only to
     an operator's fresh output, which spans its storage by construction (R2 fails otherwise); plan_access.cpp:746
     fails on disagreement; no other site.
-  - RESIDUE (open, to prove reachable or not): a published output whose storage is a PLANNED allocation (no span)
-    and whose tensor covers it at the traced sizes still takes the tensor's span; a view that stops covering it
-    at another binding would be planned short. The verification would discard it as here; none seen.
-  - AUDIT running; BUILD running; then deploy and read the next ltx_vae_decode at an off-grid size.
+  - RESIDUE CLOSED (the audit's MEDIUM, 11086aa3): a planned allocation (ResourceLiveness::tensor) had only its
+    aligned formula, so a published output of one still took the tensor's span on the traced equality. Its exact
+    bytes -- shape_bytes before the 512 alignment, which it computed already -- are now its span
+    (on_planned_allocate gains it), as explain() gives an operator's output. Every traced storage then has a span
+    (stage inputs too: meta_input makes them with aten::empty / empty_strided, explained as that operator's
+    fresh output), so a published output of a traced storage is said by its own span ALONE, and one without
+    fails the trace (no template, never the nearest formula). The tensor's span (with its equality check) is
+    left only for a storage the trace did not allocate. LOWs: the span no longer computed where the allocation's
+    formula answers (output_bytes); explain()'s R2 equality at the traced value is LibTorch's own construction --
+    a fresh output's storage is computeStorageNbytes of its sizes and strides, the span formula itself -- so it
+    holds at every binding. NIT (header comment) rewritten. First build stopped for this; rebuilt; re-audit
+    running.
+  - NEXT: deploy and read the next ltx_vae_decode at an off-grid size (template+verify, 0 discards).
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
   (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6

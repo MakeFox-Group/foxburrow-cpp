@@ -3785,7 +3785,7 @@ Arena::BlockRefusal Arena::fitting_block_state_locked_(const PrivatePool& pool, 
     return BlockRefusal::cached;
 }
 
-void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span,
+void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, std::uintptr_t base, std::size_t block,
                                         bool program, bool grew) noexcept {
     if (!pool.execution_workspace || foxburrow::stage_run_trace_directory.empty()) return;
     try {
@@ -3794,8 +3794,9 @@ void Arena::note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, co
             return;
         }
         // (the line first: a line that could not be added indexes nothing)
-        pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(span.bytes));
-        pool.run_index[span.base] = {++pool.run_count, pool.run_trace.size() - 1};
+        // (the block at the bytes it was carved for, PoolBlock::carved -- the size the reuse reads, not a lent span)
+        pool.run_trace.push_back("a" + std::to_string(asked) + "/" + std::to_string(block));
+        pool.run_index[base] = {++pool.run_count, pool.run_trace.size() - 1};
         // (its operator, when the stage thread observes them -- RunOpNamesScope)
         if (!t_run_ops.empty() && t_run_ops.back() && pool.run_trace.size() < foxburrow::kRunTraceMaxLines)
             pool.run_trace.push_back(std::string("o ") + t_run_ops.back());
@@ -4468,7 +4469,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                         out.fail = VmmSpace::Fail::ok;
                         out.span = Span{base, aligned};
                         // (a served sub-span is the run's allocation too: its line, its match, its free's line)
-                        note_run_allocation_locked_(pit->second, aligned, Span{base, aligned}, walked, false);
+                        note_run_allocation_locked_(pit->second, aligned, base, aligned, walked, false);
                         return out;
                     } catch (...) {
                         r.failed = true;   // (a sub-span that cannot be recorded ends the region's serving)
@@ -4558,7 +4559,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 // (served: a later allocation of this size is a new one; only the stage thread's retry is marked)
                 if (!off && std::this_thread::get_id() == pool.region->thread) pool.region->unserved = 0;
             }
-            note_run_allocation_locked_(pool, reuse_asked, block.span, walked, false);
+            note_run_allocation_locked_(pool, reuse_asked, block.span.base, block.carved, walked, false);
             // (E45: the reuse's ordinal in an execution pool, kept by the block for a growth that names it holder;
             //  its taker in any pool, for a holder's free: E40's traced growths name holders in any pool)
             if (pool.execution_workspace) block.ordinal = ++pool.allocations;
@@ -4864,8 +4865,9 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
                 (!pool.region || self == pool.region->thread);
             // (designated: every other field its default -- live, nothing cached or held; E45's ordinal is set at
             //  the growth's commit, its taker here)
+            const std::size_t carved = std::min(s.bytes, align_up(bytes));
             pool_blocks_.emplace(s.base, PoolBlock{
-                .pool = pool_id, .span = s, .carved = std::min(s.bytes, align_up(bytes)), .stream = stream,
+                .pool = pool_id, .span = s, .carved = carved, .stream = stream,
                 .off_phase = load_phase ? foxburrow::plan::StageAllocationScope::off_phase() : 0,
                 .off_thread = self, .taker = self});
             pool.blocks.insert(s.base);
@@ -4888,7 +4890,7 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
             // (a region's own block is no growth past the cache -- the count below skips it too -- so no `g`; its
             //  `a` line is numbered in the trace and not in PrivatePool::allocations: a served stage only, which
             //  pool_replay.py does not replay)
-            note_run_allocation_locked_(pool, align_up(bytes), s, walked, !making);
+            note_run_allocation_locked_(pool, align_up(bytes), s.base, carved, walked, !making);
         } catch (...) {
             // (a class filed for it goes with it: its carved bytes stay counted, overstated, never under)
             if (pool.region) pool.region->block_class.erase(s.base);

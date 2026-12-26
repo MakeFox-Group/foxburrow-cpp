@@ -764,8 +764,9 @@ public:
     // How many blocks a private pool holds (live or cached). A pool that held
     // the same number before and after some work did not grow for it.
     [[nodiscard]] std::size_t pool_block_count(PoolId id) const noexcept;
-    // Diagnostic: the sizes of the blocks a private pool holds right now (live and cached, or live only).
-    // Empty for a pool the arena does not hold.
+    // Diagnostic: the blocks a private pool holds right now (live and cached, or live only), each at the bytes it
+    // was carved for (PoolBlock::carved, the plan's measure; a lent span may be larger -- never summed as physical
+    // bytes). Empty for a pool the arena does not hold.
     [[nodiscard]] std::vector<std::size_t> pool_block_sizes(PoolId id, bool live_only = false) const;
     // Diagnostic (E40): the next growth of a block of each of `sizes` (aligned as the pool carves them) in pool
     // `id` is logged with its stack and the pool's blocks that could have served it, once per size -- exact sizes,
@@ -783,12 +784,12 @@ public:
     // climbs with uptime is pools that are never erased, and every pool free
     // walks them all ([alloc-pools] logs it once a minute).
     [[nodiscard]] std::size_t pool_count() const noexcept;
-    // Diagnostic: the sizes of the blocks an execution owner's workspace pool
-    // holds right now (live and cached). Empty when the owner has no pool.
+    // Diagnostic: the blocks an execution owner's workspace pool holds right now (live and cached), each at its
+    // carved bytes (as pool_block_sizes). Empty when the owner has no pool.
     [[nodiscard]] std::vector<std::size_t> execution_pool_block_sizes(const std::string& owner,
                                                                       bool live_only = false) const;
-    // Diagnostic: of those, the blocks that are neither live nor yet
-    // reusable -- released by their tensor, waiting on a stream to finish.
+    // Diagnostic: of those, the blocks that are neither live nor yet reusable -- released by their tensor, waiting
+    // on a stream to finish -- at their carved bytes.
     [[nodiscard]] std::vector<std::size_t> execution_pool_waiting_sizes(const std::string& owner) const;
     bool configure_pool(PoolId id, std::optional<bool> use_on_oom,
                         bool no_split = false) noexcept;
@@ -1897,10 +1898,10 @@ private:
     // (E23's run trace: one allocation or free of an execution pool, recorded when the trace is on)
     // (`program`: an allocation Arena::allocate's region branch walked -- on the stage's thread, the region live --
     //  which may carry the cursor's pending match line; any other leaves it pending for the stage's own allocation)
-    // (`grew`: the pool grew for it, a `g` line after its own -- a growth's block may be granule-rounded past the ask,
-    //  so the block bytes alone cannot tell a growth from a larger block reused: pool_replay.py, E45)
-    void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, const Span& span, bool program,
-                                     bool grew) noexcept;
+    // (`block`: the block's carved bytes, PoolBlock::carved; `grew`: the pool grew for it, a `g` line after its own
+    //  -- the block bytes alone cannot tell a growth from a larger block reused: pool_replay.py, E45)
+    void note_run_allocation_locked_(PrivatePool& pool, std::size_t asked, std::uintptr_t base, std::size_t block,
+                                     bool program, bool grew) noexcept;
     void note_run_free_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;
     // An allocation recorded and then unwound before any tensor had it: its line and index entry taken back.
     void unnote_run_allocation_locked_(PrivatePool& pool, std::uintptr_t base) noexcept;

@@ -5,9 +5,11 @@ The rule (pool_simulation.hpp, PoolSimulation::allocate): a freed block serves a
 at most kPoolReuseRatio times it; the smallest such block; never split; otherwise the pool grows by the request.
 
 The run trace (plan_trace_dir: <stage>.cuda<N>.run.trace, written by Arena::note_run_allocation_locked_ and
-note_run_free_locked_) has `a<asked>/<block bytes>` per allocation, numbered from 1 in order, a `g` line last among
-an allocation's lines when the pool grew for it (from bf2eca39; a growth's block may be granule-rounded past the ask,
-so the bytes alone cannot tell it from a larger block reused), and `f<n>` when allocation n is freed.
+note_run_free_locked_) has `a<asked>/<block bytes>` per allocation, numbered from 1 in order -- the block at the
+bytes it was carved for (PoolBlock::carved, from 006d1246: the size the arena's reuse reads; a block lent whole
+granules by the space is never its span here) --, a `g` line last among an allocation's lines when the pool grew for
+it (from bf2eca39: a larger block reused and a growth read alike from the bytes alone), and `f<n>` when allocation
+n is freed.
 The file is appended at every retirement: this replays the LAST segment (the last `T`) and prints the segment count
 and that segment's `H` line, so the run can be matched with its [pool-refusals] / [pool-growths] lines.
 

@@ -4386,6 +4386,34 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (5b73278d; e4d75a31 comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 19:25.
   The next SDXL LoRA job: `[train-pool] side=traced-armed` per segment, then a `[pool-growth] ... traced=1
   bytes=512` stack and its holder's free -- the six 512 B blocks named.
+- [ ] **E63** (FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
+  **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
+  discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0
+  (ltx-vae-decode): planned outputs template slot 0 dtype 15 sizes [121,3,504,576] strides [870912,290304,576,1]
+  offset 0 bytes 210760704, trace slot 0 ... bytes 214106112`. Layout identical, storage bytes not.
+  - READ: 210,760,704 = 121x3x504x576x2 (the view); 214,106,112 = 121x3x512x576x2 -- the 512-row grid's clip. The
+    output is crop_frames_in_place's (video_frames.hpp): the kept region of each frame moved to the front of the
+    SAME storage, returned as a view of the first kept*T elements -- the storage stays the whole grid-sized clip.
+    The planned output's storage_bytes comes from output_storage_bytes(trace, t, published=true)
+    (plan_access.cpp), which took the TENSOR's span as the storage's bytes whenever span == storage().nbytes() at
+    the traced sizes, and the allocation's own span only otherwise. The variant (1/1) was traced at a size ON the
+    grid (the crop removes nothing: the view covers the storage), so its formula was the view's; at 576x504 (512
+    rows cut to 504) the view no longer covers it. A choice made on traced values with no guard -- S-class: the
+    template carried a decision true only at its trace. R4's verification caught it (no wrong plan was served:
+    the key went to exact traces), but every discard is a defect.
+  - FIX (9726bc1b): for a published output, an operator-made storage is said by its allocation's own span FIRST
+    (TraceAllocation::span: the unaligned bytes of the tensor the operator made it for, explain(),
+    plan_trace.cpp: R2 attributes it only to a fresh output spanning its storage, so it is the storage's extent
+    at every binding); the tensor's span only for a storage with none (a planned allocation: its aligned formula
+    is all it has -- the view-covers-storage choice remains there, the residue below); then the aligned formula.
+    output_bytes (the charge, unpublished) unchanged: the allocation's formula first, as before. Searched for the
+    same pattern (a formula picked because two traced values agree): plan_trace.cpp:548 attributes a span only to
+    an operator's fresh output, which spans its storage by construction (R2 fails otherwise); plan_access.cpp:746
+    fails on disagreement; no other site.
+  - RESIDUE (open, to prove reachable or not): a published output whose storage is a PLANNED allocation (no span)
+    and whose tensor covers it at the traced sizes still takes the tensor's span; a view that stops covering it
+    at another binding would be planned short. The verification would discard it as here; none seen.
+  - AUDIT running; BUILD running; then deploy and read the next ltx_vae_decode at an off-grid size.
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
   (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6

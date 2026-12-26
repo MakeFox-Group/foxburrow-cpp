@@ -1028,7 +1028,8 @@ AllocationLink on_meta_allocate(std::size_t asked, std::uint64_t body_serial, st
     return link;
 }
 
-AllocationLink on_planned_allocate(const Dim& aligned, std::uint64_t body_serial, std::size_t alignment, bool capture) {
+AllocationLink on_planned_allocate(const Dim& aligned, const Dim& span, std::uint64_t body_serial,
+                                   std::size_t alignment, bool capture) {
     AllocationLink link;
     auto state = recording_state;
     if (!state || !state->recording || state->in_rule || !state->owner) return link;
@@ -1039,6 +1040,10 @@ AllocationLink on_planned_allocate(const Dim& aligned, std::uint64_t body_serial
     a.maker = state->name_id("<planned>");
     // (its size is the plan's own formula: explained as made, never by an operator's output)
     a.formula = aligned.is_symbolic() ? aligned.expr() : state->owner->pool().constant(aligned.traced_value());
+    // (and its span, the tensor's bytes before the alignment: what its storage holds, as explain() gives an
+    //  operator's output -- a published output of it is said exactly, E63)
+    a.span = span.is_symbolic() ? span.expr() : state->owner->pool().constant(span.traced_value());
+    a.span_bytes = span.traced_value();
     a.explained = true;
     state->allocations.push_back(a);
     state->push(EventKind::Alloc, id);

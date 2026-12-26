@@ -921,34 +921,39 @@ namespace {
 // in one its formula, the allocation that made it, else the tensor's own span when it covers the whole
 // storage. Never a plain number in a formula's place (that would pin a shape-dependent size): such an
 // output fails the trace. The one formula of output_bytes and of a planned output's storage_bytes.
-// `published` (a PlannedOutput's storage_bytes): the storage's own byte count, unaligned -- an operator-made
-// storage's own span first (TraceAllocation::span: E63, never the tensor's span merely because the two agree
-// at the traced sizes), else a tensor's span that covers its storage. An allocation's formula is the bytes
-// ASKED OF THE ALLOCATOR, rounded up to the trace's alignment: right for output_bytes' charge, and 1 to 511
-// bytes over what the bus will hold (glucose 12-18, T1: every forecast of a storage not a multiple of 512
-// missed by that rounding); a planned allocation's view has only that aligned formula, the nearest known.
+// `published` (a PlannedOutput's storage_bytes): the storage's own byte count, unaligned -- a traced storage's
+// own span (TraceAllocation::span; E63: never the tensor's span merely because the two agree at the traced
+// sizes), else, for a storage the trace did not allocate, a tensor's span that covers it. An allocation's
+// formula is the bytes ASKED OF THE ALLOCATOR, rounded up to the trace's alignment: right for output_bytes'
+// charge, and 1 to 511 bytes over what the bus will hold (glucose 12-18, T1: every forecast of a storage not a
+// multiple of 512 missed by that rounding).
 Dim output_storage_bytes(PlanTrace* trace, const at::Tensor& t, bool published = false) {
     const auto nbytes = static_cast<std::int64_t>(t.storage().nbytes());
     if (!trace) return Dim(nbytes);
     const auto id = foxburrow::plan::detail::traced_allocation_id(t);
     const auto* a = id ? &trace->allocations().at(*id) : nullptr;
-    // (published: the storage an operator made is said by its own span, FIRST -- the bytes of the tensor it was
-    //  made for, unaligned -- never by the published tensor's span because the two are equal at the traced
-    //  sizes: a choice made on traced values with no guard, which holds only where the view covers its storage.
-    //  E63: ltx_vae_decode's crop (crop_frames_in_place) is a view of the whole grid-sized clip; traced on the
-    //  grid the crop removed nothing and the view's span equalled the storage, so the template planned the
-    //  view's bytes, and at 576x504 -- the 512-row grid cut to 504 -- every tail's verification met the
-    //  storage's 214,106,112 against the planned 210,760,704: eight discards, glucose 12-25 22:03. The same
-    //  span serves a view of a larger storage: glucose 12-18, h3_dit_sample slot 0, a [1,24,72,26,40] float view
-    //  (7,188,480 bytes) of a 7,292,160-byte storage.)
-    if (published && a && a->span != foxburrow::plan::kNoExpr && a->span_bytes == nbytes)
-        return Dim::symbolic(nbytes, a->span);
-    // (a planned allocation has no span, only its aligned formula: published, the tensor's own span where it
-    //  covers the storage -- exact at the traced sizes, the allocator's rounding not in it (T1) -- else that
-    //  formula, the nearest known; the view-covers-storage choice there is E63's open residue)
-    const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
-    if (published && span.traced_value() == nbytes) return span;
+    if (a && published) {
+        // (published: a traced storage is said by its OWN span -- the bytes of the tensor it was made for,
+        //  unaligned: an operator's output's extent (explain), a planned tensor's bytes (on_planned_allocate) --
+        //  never by the published tensor's span because the two are equal at the traced sizes: a choice made on
+        //  traced values with no guard, which holds only where the view covers its storage. E63: ltx_vae_decode's
+        //  crop (crop_frames_in_place) is a view of the whole grid-sized clip; traced on the grid the crop removed
+        //  nothing and the view's span equalled the storage, so the template planned the view's bytes, and at
+        //  576x504 -- the 512-row grid cut to 504 -- every tail's verification met the storage's 214,106,112
+        //  against the planned 210,760,704: eight discards, glucose 12-25 22:03. The same span says a view of a
+        //  larger storage: glucose 12-18, h3_dit_sample slot 0, a [1,24,72,26,40] float view (7,188,480 bytes)
+        //  of a 7,292,160-byte storage.)
+        if (a->span != foxburrow::plan::kNoExpr && a->span_bytes == nbytes) return Dim::symbolic(nbytes, a->span);
+        // (a traced storage with no span of its bytes has no formula that says them exactly: no template, never
+        //  the nearest one)
+        trace->fail("plan: a published output's storage (" + std::to_string(nbytes) + " bytes) has no span of its "
+                    "own bytes" + (a->span == foxburrow::plan::kNoExpr ? std::string()
+                                   : " (its span " + std::to_string(a->span_bytes) + ")"));
+        return Dim(nbytes);
+    }
     if (a && a->formula != foxburrow::plan::kNoExpr) return Dim::symbolic(a->asked, a->formula);
+    // (a storage the trace did not allocate: the tensor's span, only where it covers the storage)
+    const auto span = foxburrow::plan::storage_bytes(trace->layout_of(t), t.element_size());
     if (span.traced_value() != nbytes) {
         trace->fail("plan: an output whose storage (" + std::to_string(nbytes) + " bytes) is neither a traced "
                     "allocation nor spanned by the tensor (" + std::to_string(span.traced_value()) + ")");

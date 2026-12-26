@@ -83,7 +83,8 @@ public:
         const auto sizes = plan::traced_values(shape);
         auto count = aligned_device_tensor_bytes(bytes(sizes, dtype));
         const auto requested = count;   // (before a pooled slot replaces it)
-        const auto formula = plan::align_up(shape_bytes(shape, dtype), static_cast<std::int64_t>(kAlignment));
+        const auto exact = shape_bytes(shape, dtype);
+        const auto formula = plan::align_up(exact, static_cast<std::int64_t>(kAlignment));
         if (formula.traced_value() != static_cast<std::int64_t>(requested))
             throw std::logic_error("tensor plan alignment disagrees with the device's");
         auto storage = std::make_shared<Allocation>();
@@ -91,7 +92,8 @@ public:
         storage->state = state_;
         storage->bytes = count;
         storage->index = state_->structure.allocations++;
-        storage->link = plan::detail::on_planned_allocate(formula, state_->serial, kAlignment, state_->pool.capture());
+        storage->link = plan::detail::on_planned_allocate(formula, exact, state_->serial, kAlignment,
+                                                          state_->pool.capture());
         state_->structure.sequence = plan_structure_mix(state_->structure.sequence, 0x41);
         if (PlanStructureScope::tracing()) {
             std::string token = "r" + std::to_string(requested) + "/" + std::to_string(count) + ";";

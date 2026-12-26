@@ -194,11 +194,20 @@ std::optional<VmmSpace::Band>
 VmmSpace::band_of_locked_(std::uintptr_t va) const noexcept {
     for (const auto& c : chunks_) {
         if (va < c.base || va >= c.base + c.bytes) continue;
-        if (va < c.dur_hw) return Band::durable;
+        if (va < c.dur_hw) return lent_run_locked_(va) ? Band::workspace : Band::durable;
         if (va >= c.ws_lw) return Band::workspace;
         return std::nullopt;          // the unassigned gap
     }
     return std::nullopt;              // not ours
+}
+
+const std::pair<const std::uintptr_t, std::size_t>*
+VmmSpace::lent_run_locked_(std::uintptr_t va) const noexcept {
+    if (lent_runs_.empty()) return nullptr;
+    auto it = lent_runs_.upper_bound(va);
+    if (it == lent_runs_.begin()) return nullptr;
+    --it;
+    return va < it->first + it->second ? &*it : nullptr;
 }
 
 bool VmmSpace::extend_band_locked_(Band band, std::size_t bytes) noexcept {
@@ -597,10 +606,26 @@ std::optional<Span> VmmSpace::va_take_locked_(std::size_t bytes, Band band) noex
                     if (base > block) va_give_locked_({block, base - block});
                     if (base + extent < block + block_size)
                         va_give_locked_({base + extent, block + block_size - base - extent});
-                    live_spans_[base] = extent;
-                    va_live_bytes_ += extent;
+                    // (E64) LENT, not spent: the run is the workspace band's until it empties, the span its ask (512,
+                    // as the band path's), and the tail the workspace free list -- given after the run is recorded,
+                    // so band_of files it there. A run that cannot be recorded (host memory) is the whole extent
+                    // as before this design: the granules still one kind, the tail inside the span, counted.
+                    try {
+                        lent_runs_.emplace(base, extent);
+                    } catch (...) {
+                        lent_unrecorded_.fetch_add(1, std::memory_order_relaxed);
+                        live_spans_[base] = extent;
+                        va_live_bytes_ += extent;
+                        va_live_peak_ = std::max(va_live_peak_, va_live_bytes_);
+                        return Span{base, extent};
+                    }
+                    lent_bytes_ += extent;
+                    lent_carves_.fetch_add(1, std::memory_order_relaxed);
+                    live_spans_[base] = bytes;
+                    va_live_bytes_ += bytes;
                     va_live_peak_ = std::max(va_live_peak_, va_live_bytes_);
-                    return Span{base, extent};
+                    if (bytes < extent) va_give_locked_({base + bytes, extent - bytes});
+                    return Span{base, bytes};
                 }
             }
         }
@@ -689,13 +714,18 @@ void VmmSpace::va_give_locked_(Span s) noexcept {
         return;
     }
     auto& bs = band_(*b);
+    // (E64) and never across a lent run's edge: a block spanning one would hand durable addresses to workspace asks
+    // (or keep a run from ever reading empty). Both outside every run is the common case -- two null lookups.
+    const auto same_run = [&](std::uintptr_t x, std::uintptr_t y) {
+        return lent_run_locked_(x) == lent_run_locked_(y);
+    };
     // Coalesce with address neighbours, WITHIN THIS BAND ONLY. Two free blocks
     // either side of a frontier are not neighbours: merging them would create
     // one block spanning both territories, and every later split of it would
     // hand durable addresses to workspace asks. The frontier absorbs that
     // territory instead.
     auto next = bs.free_by_addr.lower_bound(s.base);
-    if (next != bs.free_by_addr.end() && s.end() == next->first) {
+    if (next != bs.free_by_addr.end() && s.end() == next->first && same_run(s.base, next->first)) {
         const std::size_t nb = next->second.bytes;
         bs.buckets[static_cast<std::size_t>(bucket_for_(nb))].erase(next->first);
         s.bytes += nb;
@@ -705,7 +735,7 @@ void VmmSpace::va_give_locked_(Span s) noexcept {
         auto prev = bs.free_by_addr.lower_bound(s.base);
         if (prev != bs.free_by_addr.begin()) {
             --prev;
-            if (prev->first + prev->second.bytes == s.base) {
+            if (prev->first + prev->second.bytes == s.base && same_run(prev->first, s.base)) {
                 bs.buckets[static_cast<std::size_t>(bucket_for_(prev->second.bytes))]
                     .erase(prev->first);
                 s.base = prev->first;
@@ -714,6 +744,16 @@ void VmmSpace::va_give_locked_(Span s) noexcept {
             }
         }
     }
+    // (E64) THE RETURN: the free that leaves one block covering a whole lent run gives the run back -- out of the
+    // workspace lists, out of the table, and given again, now durable territory by band_of. No sweep, no timer.
+    if (*b == Band::workspace)
+        if (const auto* run = lent_run_locked_(s.base); run && run->first == s.base && run->second == s.bytes) {
+            lent_bytes_ -= std::min(lent_bytes_, s.bytes);
+            lent_runs_.erase(s.base);
+            lent_returns_.fetch_add(1, std::memory_order_relaxed);
+            va_give_locked_(s);
+            return;
+        }
     bs.free_by_addr[s.base] = {s.bytes};
     bs.buckets[static_cast<std::size_t>(bucket_for_(s.bytes))][s.base] = s.bytes;
 }
@@ -1182,8 +1222,10 @@ std::size_t VmmSpace::harvest_idle_locked_(
             // they still hold budget — a slow leak of committed bytes with no
             // symptom until a refusal. They belong to nobody, which means they
             // back nothing, which means anybody may take them.
-            const bool in_band = (band == Band::durable) ? (va < c.dur_hw)
-                                                         : (va >= c.ws_lw);
+            // (E64: a granule of a lent run is the workspace band's -- band_of's one exception, read the same way)
+            const bool lent    = va < c.dur_hw && lent_run_locked_(va);
+            const bool in_band = (band == Band::durable) ? (va < c.dur_hw && !lent)
+                                                         : (va >= c.ws_lw || lent);
             const bool in_gap  = (va >= c.dur_hw && va < c.ws_lw);
             // ONE REJECTION POINT, so no filter can drop a vacancy's granule
             // without the vacancy hearing about it. The band and range tests
@@ -1233,8 +1275,10 @@ std::size_t VmmSpace::harvest_idle_locked_(
             // it backs nothing for anybody and is the first thing to take;
             // it sorts by its own flag rather than by a distance, because the
             // subtraction would run the wrong way and wrap.
+            // (a lent granule sorts first in its borrower's harvest, beside the gap's: it is the farthest from the
+            //  workspace frontier, and the subtraction would wrap)
             const std::size_t dist =
-                in_gap ? 0
+                in_gap || lent ? 0
                        : (band == Band::durable
                               ? static_cast<std::size_t>(c.dur_hw - va)
                               : static_cast<std::size_t>(va - c.ws_lw));
@@ -2435,6 +2479,8 @@ void VmmSpace::abandon() noexcept {
     // Frontiers collapse with the tables: an abandoned space owns no
     // territory, so nothing here can answer a band question afterwards.
     for (auto& c : chunks_) { c.dur_hw = c.base; c.ws_lw = c.base + c.bytes; }
+    lent_runs_.clear();
+    lent_bytes_ = 0;
     live_spans_.clear();
     retiring_spans_.clear();
     vacant_spans_.clear();
@@ -3297,6 +3343,11 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
     st.rung_entries     = rung_entries_.load(std::memory_order_relaxed);
     st.cross_band_takes = cross_band_takes_.load(std::memory_order_relaxed);
     st.frontier_moves   = frontier_moves_.load(std::memory_order_relaxed);
+    st.lent_carves      = lent_carves_.load(std::memory_order_relaxed);
+    st.lent_returns     = lent_returns_.load(std::memory_order_relaxed);
+    st.lent_unrecorded  = lent_unrecorded_.load(std::memory_order_relaxed);
+    st.lent_runs        = lent_runs_.size();
+    st.lent_bytes       = lent_bytes_;
     std::size_t idle = 0, pinned = 0, fenced_idle = 0, draining = 0;
     // Per-band sums come from the same single walk, keyed off the frontier —
     // no second pass and no tag.
@@ -3307,8 +3358,10 @@ VmmSpace::Stats VmmSpace::stats() const noexcept {
         for (std::size_t k = 0; k < n; ++k) {
             const Granule& gr = granules_[base + k];
             const std::uintptr_t va = c.base + k * gran_;
-            const bool dur = va < c.dur_hw;
-            const bool ws  = va >= c.ws_lw;
+            // (E64: a lent run's granules are the workspace band's, as band_of answers)
+            const bool lent = va < c.dur_hw && lent_run_locked_(va);
+            const bool dur = va < c.dur_hw && !lent;
+            const bool ws  = va >= c.ws_lw || lent;
             // The gap is the third row, not a hole in the census: a contracted
             // granule keeps its mapping while it changes hands, so committed
             // bytes really can live here. dur/ws/gap partition the chunk, so the
@@ -3536,7 +3589,11 @@ std::vector<std::string> VmmSpace::layout_lines() const {
                   "MiB committed=" + std::to_string(st.committed_gap >> 20) +
                   "MiB (idle " + std::to_string(st.idle_gap >> 20) + "MiB)");
     out.push_back("  frontier_moves=" + std::to_string(st.frontier_moves) +
-                  " cross_band_takes=" + std::to_string(st.cross_band_takes));
+                  " cross_band_takes=" + std::to_string(st.cross_band_takes) +
+                  " lent=" + std::to_string(st.lent_runs) + "x" + std::to_string(st.lent_bytes >> 20) +
+                  "MiB lent_carves=" + std::to_string(st.lent_carves) +
+                  " lent_returns=" + std::to_string(st.lent_returns) +
+                  " lent_unrecorded=" + std::to_string(st.lent_unrecorded));
     // Commit-state runs, bounded.
     std::lock_guard<std::mutex> lk(mu_);
     std::size_t emitted = 0;

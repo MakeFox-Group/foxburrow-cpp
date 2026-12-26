@@ -818,6 +818,13 @@ public:
         // see the [alloc-outcomes] comment in main.cpp for the measurement.
         std::uint64_t cross_band_takes = 0;
         std::uint64_t frontier_moves   = 0;  // extends + contracts, both bands
+        // (E64) whole-granule runs the durable band lends the workspace band (va_take_locked_'s donor path):
+        // carves made through one and runs returned (cumulative, like frontier_moves), and those lent now
+        std::uint64_t lent_carves  = 0;
+        std::uint64_t lent_returns = 0;
+        std::size_t   lent_runs    = 0;
+        std::size_t   lent_bytes   = 0;
+        std::uint64_t lent_unrecorded = 0;   // (donor carves whose run could not be recorded: whole extent, as before)
         // Only the physical ledger determines available bytes. Virtual
         // extents include vacant/unbacked addresses and are not a debit.
         [[nodiscard]] std::size_t available_bytes() const noexcept {
@@ -954,7 +961,12 @@ private:
     // comparisons against the chunk's own water marks cannot drift.
     //
     // nullopt = the address is in the UNASSIGNED gap (or not ours at all).
+    // (E64) One exception, by a table that has one writer and one eraser: a run in durable territory the durable
+    // band LENT the workspace band (lent_runs_) answers workspace -- its true band, every span in it a workspace one.
     [[nodiscard]] std::optional<Band> band_of_locked_(std::uintptr_t va) const noexcept;
+    // (E64) the lent run holding `va`, or null; with none lent, one emptiness test.
+    [[nodiscard]] const std::pair<const std::uintptr_t, std::size_t>* lent_run_locked_(
+        std::uintptr_t va) const noexcept;
     static constexpr Band peer_band_(Band b) noexcept {
         return b == Band::durable ? Band::workspace : Band::durable;
     }
@@ -1394,6 +1406,13 @@ private:
 
     // Live spans, by base — release_span/owns resolve exact extents here.
     std::map<std::uintptr_t, std::size_t>        live_spans_;
+    // (E64) LENT RUNS, by base: whole-granule runs of durable territory lent to the workspace band when it could not
+    // place an ask in its own (va_take_locked_'s donor path; written there, erased by va_give_locked_ when one free
+    // block covers the run again, cleared at abandon). Their granules back only workspace spans, so per-granule
+    // funding stays one kind; the run's tail past its first ask is the workspace band's free list, so later
+    // workspace carves pack into the lent granules at 512 instead of each taking whole granules of its own.
+    std::map<std::uintptr_t, std::size_t>        lent_runs_;
+    std::size_t                                  lent_bytes_ = 0;
     // Released owners whose VA cannot yet be reused. These remain charged in
     // va_live_bytes_ until the final covering fence lifts; granule refs have
     // already moved to the fenced idle state.
@@ -1462,6 +1481,9 @@ private:
     std::atomic<std::uint64_t> rung_entries_{0};
     std::atomic<std::uint64_t> cross_band_takes_{0};
     std::atomic<std::uint64_t> frontier_moves_{0};
+    std::atomic<std::uint64_t> lent_carves_{0};
+    std::atomic<std::uint64_t> lent_returns_{0};
+    std::atomic<std::uint64_t> lent_unrecorded_{0};
 
     static std::atomic<int>  g_capture_gate;      // process-wide depth
     static std::atomic<int>  g_cumem_active;      // live DriverClaims, process-wide

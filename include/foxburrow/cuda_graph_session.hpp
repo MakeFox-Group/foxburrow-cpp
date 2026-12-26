@@ -4,6 +4,7 @@
 #include <functional>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fb { struct TracedPoolGrowth; }
@@ -46,7 +47,7 @@ public:
     std::vector<std::size_t> pool_block_sizes() const;
     // Diagnostic (E40): Arena::trace_pool_growth on the session's pool. False before the pool exists (the first
     // run_in_pool makes it).
-    bool trace_pool_growth(const std::vector<std::size_t>& sizes);
+    bool trace_pool_growth(const std::vector<std::pair<std::size_t, std::size_t>>& sizes);
     // Arena::traced_pool_growth on the session's pool: the armed sizes not yet said, the traced holders still live.
     fb::TracedPoolGrowth traced_pool_growth() const;
     // Runs `work` on the capture stream with this thread's allocations taken

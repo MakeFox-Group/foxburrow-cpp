@@ -768,7 +768,11 @@ public:
     // Diagnostic (E40): the next growth of a block of each of `sizes` (aligned as the pool carves them) in pool
     // `id` is logged with its stack and the pool's blocks that could have served it, once per size -- exact sizes,
     // so a pool that grows thousands of blocks logs only the few asked for. False for a pool the arena does not hold.
-    bool trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes);
+    // Each entry is (bytes, planned): the growths of that size to let pass first -- the plan's simulation's own
+    // count of it, so the traced growth is the first past the plan's (0: a size the simulation never grew, its first
+    // growth). Read as the first extra only while the real growths of that size come in the plan's order; a
+    // growth retried after a refusal counts again.
+    bool trace_pool_growth(PoolId id, const std::vector<std::pair<std::size_t, std::size_t>>& sizes);
     // What pool `id`'s trace has not said yet (TracedPoolGrowth, above the class).
     [[nodiscard]] TracedPoolGrowth traced_pool_growth(PoolId id) const;
     // How many private pools the arena holds (in use, or finished and not
@@ -1815,7 +1819,8 @@ private:
         bool execution_workspace = false;
         // E40: block sizes (aligned) whose next growth in this pool is logged with its stack, each once
         // (trace_pool_growth): a block a plan's simulation did not grow, named where the run asks for it.
-        std::set<std::size_t> traced_growth;
+        // (size -> the growths of it still to pass before the traced one, E40's count arming)
+        std::map<std::size_t, std::size_t> traced_growth;
         // (E45: the execution pool's growths, and those past a block that holds the request, by the states of those
         //  blocks -- a growth counted once per state among them -- with their bytes; the growths with no such
         //  block apart)

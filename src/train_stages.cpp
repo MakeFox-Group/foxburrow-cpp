@@ -1509,7 +1509,7 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
     // E40: the sizes an earlier segment of this run found unsimulated, traced where this one grows them (the pool
     // exists now; a diagnostic that cannot be armed is said, never the segment's failure).
     if (session) try {
-        std::vector<std::size_t> traced;
+        std::vector<std::pair<std::size_t, std::size_t>> traced;
         {
             // (consumed: a segment that unwinds before its end leaves no word armed for the next)
             std::lock_guard lock(run->mu);
@@ -1800,15 +1800,15 @@ void run_segment_steps(const TrainJob& job, const train::TrainModules& models, c
             log_pool_histogram("unsimulated", job.id(), begin, end, missed);
         }
         if (session && plan && !missed.empty()) {
-            // (for the next segment's graph pool to trace: each size once, and only sizes the simulation never
-            //  grew -- of a size it grew too, the first growth is one it planned, and which of them is the extra
-            //  no order says)
-            const std::set<std::size_t> grown(plan->simulated_pool.begin(), plan->simulated_pool.end());
-            std::set<std::size_t> untraced;
-            for (const auto size : missed)
-                if (!grown.contains(size)) untraced.insert(size);
+            // (for the next segment's graph pool to trace: each size once, past the simulation's own count of it --
+            //  a size it never grew traced at its first growth; one it grew too (the 512 B extras, 12-23..12-25)
+            //  at the first growth past its count, the first extra while the run grows that size in the plan's order)
+            std::map<std::size_t, std::size_t> planned;
+            for (const auto size : plan->simulated_pool) ++planned[size];
+            std::map<std::size_t, std::size_t> arm;
+            for (const auto size : missed) arm.emplace(size, planned.contains(size) ? planned.at(size) : 0);
             std::lock_guard lock(run->mu);
-            run->unsimulated_pool.assign(untraced.begin(), untraced.end());
+            run->unsimulated_pool.assign(arm.begin(), arm.end());
         }
     } catch (...) {
         // (said, so a comparison that could not be made is not read as one that found nothing)

@@ -3896,11 +3896,11 @@ std::vector<std::size_t> Arena::pool_block_sizes_locked_(PoolId id, bool live_on
     return sizes;
 }
 
-bool Arena::trace_pool_growth(PoolId id, const std::vector<std::size_t>& sizes) {
+bool Arena::trace_pool_growth(PoolId id, const std::vector<std::pair<std::size_t, std::size_t>>& sizes) {
     std::lock_guard<std::mutex> lk(mu_);
     const auto pool = private_pools_.find(id);
     if (pool == private_pools_.end()) return false;
-    for (const auto size : sizes) pool->second.traced_growth.insert(align_up(size));
+    for (const auto& [size, planned] : sizes) pool->second.traced_growth[align_up(size)] = planned;
     return true;
 }
 
@@ -3909,7 +3909,7 @@ TracedPoolGrowth Arena::traced_pool_growth(PoolId id) const {
     TracedPoolGrowth out;
     const auto pool = private_pools_.find(id);
     if (pool == private_pools_.end()) return out;
-    out.unsaid.assign(pool->second.traced_growth.begin(), pool->second.traced_growth.end());
+    for (const auto& [size, planned] : pool->second.traced_growth) out.unsaid.push_back(size);
     for (const auto base : pool->second.blocks)
         if (const auto block = pool_blocks_.find(base);
             block != pool_blocks_.end() && block->second.live && block->second.trace_free)
@@ -4573,9 +4573,19 @@ Arena::AllocOut Arena::allocate(std::size_t bytes, Lifetime lt,
         // (an execution pool's growths past [training] pool_trace's threshold, or a size this pool was asked to
         //  trace, E40: once)
         const auto threshold = foxburrow::pool_growth_trace_bytes.load(std::memory_order_relaxed);
-        // (one attempt per traced size, under the arena's lock: erased now, so a record that cannot be made is
-        //  lost, and the segment's end names the traced sizes never said -- Arena::traced_pool_growth)
-        const bool traced = !pool.traced_growth.empty() && pool.traced_growth.erase(align_up(bytes)) != 0;
+        // (one attempt per traced size, under the arena's lock, once its planned growths have passed: erased now,
+        //  so a record that cannot be made is lost, and the segment's end names the traced sizes never said --
+        //  Arena::traced_pool_growth. Reached by growths only: a reuse returned above)
+        bool traced = false;
+        if (!pool.traced_growth.empty())
+            if (const auto t = pool.traced_growth.find(align_up(bytes)); t != pool.traced_growth.end()) {
+                if (t->second == 0) {
+                    pool.traced_growth.erase(t);
+                    traced = true;
+                } else {
+                    --t->second;
+                }
+            }
         const bool said = (pool.execution_workspace && threshold && bytes >= threshold) || traced;
         if ((pool.execution_workspace && !making) || said) {
             // E45's census: every block of the pool at least the request's size, by why it did not serve it -- the

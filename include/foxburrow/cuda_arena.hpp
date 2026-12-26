@@ -1402,7 +1402,8 @@ public:
     // E23 step 9: the end of a stage run's offsets for `owner` (the runner, at the stage's end): its offer dropped,
     // its pool's region released (or at its last live sub-span's free) and reported; a pool that outlives the stage
     // (a card's tagger) serves no later stage from it.
-    // (`completed`: the stage succeeded -- said on its regions' run lines, stage_completed)
+    // (`completed`: the stage succeeded -- said on its regions' run lines, stage_completed: 1, or 0 for a cancel or a
+    //  failure; a region retire_execution_pool_ ended before this close keeps -1)
     void close_stage_offsets(const std::string& owner, bool completed) noexcept;
     // E23 step 9: a stage's static offsets for `owner`'s execution pool, made by the runner before the stage's first
     // allocation (outside this arena's lock: making them can take ~150 ms); the pool takes them when it is made, and

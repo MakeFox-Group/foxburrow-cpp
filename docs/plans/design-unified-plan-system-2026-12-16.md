@@ -5941,6 +5941,17 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 19:13 local (the window 17:54:11-19:09:43 on 00dd2dce, the E61 build, 1.25 h, store cold; and
+the first 4 minutes of 19:09:43- on the E62 build).**
+- GET /api/v1/plan, the window's last snapshot (19:00:39): settle 4,146 checks, 0 differences, 0 refusals, 0 errors;
+  failures 0. The new boot at 19:13: 1 check, clean, forecasts 0 misses, run_verify_unsettled 0.
+- Log 17:54-19:09: 0 discards, 0 [error]. [plan] outcomes: template+verify 2,742, trace 1,910, template 874,
+  template+check 680, template+run 130, exact 83. TWO defects, both read above: 18:57:42 a served sdxl vae_decode
+  region refused by the card for a moment and its correct variant revoked (E62, fixed and deployed 19:09); 18:58:51
+  LoRA job 35846428's segment #69, 3,072 B over (E40's 512 B x6 tail; its count-armed trace being built). The new
+  boot's first minutes: 0 discards, 0 [error], 0 overdrafts.
+- Verdict: 0 discards, clean settle; 1.25 h stores, traces not settled. Items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN;
+  E40 (tail), E45, E61 (Anima check), E62 (proof) open.
 **P3 READING 12-25 17:13 local (the window 16:28:07- on 2cc8bf3e, the plan-growths build; store cold from the build
 id, 0.7 h old).**
 - GET /api/v1/plan at 17:13: settle 2,513 checks, 0 differences, 0 refusals, 0 errors; run_verify_unsettled 0;

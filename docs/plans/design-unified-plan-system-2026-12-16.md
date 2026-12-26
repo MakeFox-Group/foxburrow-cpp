@@ -6274,6 +6274,11 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**READING 12-26 05:50 local (the held boot, 3.8 h, 1,032 stages).** 0 [error], 0 discards, 0 overdrafts, 0 conflicts;
+settle_checks 2,255, differences 0, refusals 0, errors 0. E64 holds: cuda0 113 lent carves, 113 returned, lent 0,
+unrecorded 0. E66: 196 loads past 500 MiB, one under 1 GB/s -- the same band-path LTX-AudioConnector load of 04:15
+(ring wait 0 ms), none since.
+
 **P3 READING 12-26 05:13 local (the held boot on efdf68ab since 02:05:29, 3.1 h, cold at its start).** GET /plan:
 settle_checks 1,420, differences 0, refusals 0, errors 0; offset_checks 1,449, errors 0; failures 0; run_verify 69
 answers, 40 verified, 0 misses. Log: 0 discards, 0 `[plan]` warning / error lines. Full traces of plans by hour

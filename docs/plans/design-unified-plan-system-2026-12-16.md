@@ -4386,7 +4386,7 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
   (5b73278d; e4d75a31 comments only): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 19:25.
   The next SDXL LoRA job: `[train-pool] side=traced-armed` per segment, then a `[pool-growth] ... traced=1
   bytes=512` stack and its holder's free -- the six 512 B blocks named.
-- [ ] **E63** (FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
+- [x] **E63** (CLOSED 12-25 23:13: proven live, below; FOUND 12-25 22:03, glucose on 5b73278d+E45 holders (d65ba95f store), the prod monitor's [error] read)
   **a published output's storage planned as the view's bytes because the two agreed at the traced sizes.** Eight
   discards, every tail (0/10/20/40) of ltx_vae_decode 576x504x121 on both cards: `verification: alternative 0
   (ltx-vae-decode): planned outputs template slot 0 dtype 15 sizes [121,3,504,576] strides [870912,290304,576,1]
@@ -4433,7 +4433,10 @@ reasons this boot: moss_vae_decode "symbol moss.prompt.0.tokens (unread) outside
     (a LOW), a NIT on the design log; 3f135e55 comments) -- all fixed. BUILT (8b0b643c; 3f135e55 comment-only,
     rebuilt): ninja_exit=0, plan_rules_check PASSED 0 failures. DEPLOYED to glucose 22:36:01 (pid 4054193, store
     build 8b12bbe2; boot workspace 33,554,432 B).
-  - NEXT: read the next ltx_vae_decode at an off-grid size (template+verify, 0 discards) to close.
+  - PROVEN 12-25 23:13 (glucose 3f135e55 since 22:36): ltx_vae_decode answered by template+verify at four OFF-GRID
+    sizes, every tail on both cards -- 536x536 (the 544 grid cut on both axes) x8, 608x472 (rows cut) x8,
+    616x472 (both) x7, 656x440 (both) x8, all at 121 frames -- 31 verifications of the cropped output's storage
+    against its trace, 0 discards; 0 traces failed for a span (`no span of its own bytes` absent). CLOSED.
 - [ ] **E62** (FOUND 12-25 18:57, glucose on 00dd2dce, the defect watch) **a served region whose block the card refused
   for a moment revokes a correct variant for the rest of the build.** Job 35846660, sdxl_vae_decode_final on cuda0
   (the 5090), 18:57:42: SERVED, region 1,344.6 MiB; [plan-offsets-run] region_refused=1 retries=1 run_only=6
@@ -6008,6 +6011,19 @@ want one long run on one build. P3's window and p3c.py's start move here. No res
     No crop guard (0x138d45f), no pad_t guard (0x138d93e) and no clone guard remain. GET /api/v1/plan: settle
     1,229 checks with 0 differences, 0 refusals and 0 errors; offsets 1,259 with 0 errors; failures 0; run_verify
     40 answers with 0 misses. plan_rules_check (a09e2601) passes with 0 failures, and the fold case holds.
+**P3 READING 12-25 23:13 local (the window 22:36:01- on 3f135e55, the E63 build, 0.6 h, store cold).**
+- GET /api/v1/plan 23:13: settle 2,219 checks, 0 differences, 0 refusals, 0 errors; discards 0 on every op.
+- Log 22:36-23:13: 0 discards, 0 [error], 0 execution overdrafts. [plan] outcomes: template+verify 701, trace 694,
+  template 120, template+check 92, template+run 49. E63 proven (above).
+- Template shares at 0.6 h: tagger 100%, moss_dit_sample 95% (2,412 answers / 116 traces), ltx_connect 78%,
+  ltx_text_encode 68%, moss_init_latent 67%, moss_text_encode 64%, ltx_image_encode 62%, ltx_vae_decode 56%,
+  rrdb 41%, moss_vae_decode 37%; sdxl vae_decode / vae_encode / text_encode 0% -- SDXL traffic began only at 23:08
+  (its first plan-builds then: 104 vae_decode traces are its first jobs' tile variants, every one `no variant
+  yet`), not a defect. Full traces by kind (moss_vae_decode): no variant yet 144, periodic check 50, R3 range 48,
+  division 18, loop class 10, no variant applies 14 -- a cold store filling.
+- Verdict: 0 discards, clean settle; 0.6 h store, traces not settled. Items 3, 4, 5, 8, 9, 11, 12 and P3 stay OPEN;
+  E40 (tail), E45 (holders deployed, awaiting an overdraft; E45 b open), E61 (Anima check), E62 (proof) open;
+  E63 CLOSED.
 **P3 READING 12-25 20:25 local (the window 19:25:37- on 5b73278d, the E40 tail-trace build, 1.0 h, store cold).**
 - GET /api/v1/plan 20:25: settle 5,438 checks, 0 differences, 0 refusals, 0 errors; discards 0 on every op.
 - Log 19:25-20:26: 0 discards, 0 [error]. [plan] outcomes: template+verify 2,636, trace 1,847, template+check

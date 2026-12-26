@@ -6595,7 +6595,10 @@ no Anima / Flux2 / Z-Image text load yet in the window (open until one validates
       wrote the span as the block (`a<asked>/<span>`), so pool_replay.py would have replayed the old reuse on lent
       blocks and named a departure that is gone; LOW -- the block-size diagnostics' docs said "sizes of the blocks";
       NITs -- pool_replay.py's header, the trace field's reader. ALL FIXED in 54f44767 (the trace writes carved;
-      note_run_allocation_locked_ takes the base and the carved bytes; docs say carved). Re-audit and build running.
+      note_run_allocation_locked_ takes the base and the carved bytes; docs say carved). RE-AUDIT (54f44767): no
+      correctness bug; LOWs -- pool_replay.py's no-`g` text and one comment still named a granule-rounded growth (now
+      they name the two trace generations: span before 006d1246, carved since); NITs -- the growth's local `carved`
+      hid Arena::carved() (renamed block_carved), "block bytes" wording. ALL FIXED (b1cf6347, 31ca9e7a). Building.
     - NOT FIXED BY IT (E64, opened below): the donor path's physical cost. Each donor block still holds whole
       granules past its ask (granule slack, counted in `held` against the budget): with the fix a stage's ~47 blocks
       cost at most ~94 MiB of slack where the cascade cost 492.
